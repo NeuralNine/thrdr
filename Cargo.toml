@@ -1,0 +1,18 @@
+[package]
+name = "thrdr"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "5"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+# Compile dependencies with full optimizations so `cargo run` stays snappy.
+[profile.dev.package."*"]
+opt-level = 3
