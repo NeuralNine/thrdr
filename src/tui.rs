@@ -27,7 +27,9 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 
 use crate::discover;
-use crate::meta::{MetaStore, Settings, TagColor, normalize_group, normalize_tag};
+use crate::meta::{
+    KeyAction, KeySpec, MetaStore, Settings, TagColor, normalize_group, normalize_tag,
+};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume::{self, LaunchAction};
 use crate::search::{self, Filters, MatchLoc, SearchHit};
@@ -48,7 +50,7 @@ pub struct RunOptions {
     pub settings_path: PathBuf,
 }
 
-const SETTINGS_COUNT: usize = 5;
+const SETTINGS_COUNT: usize = 6;
 
 // Semantic ANSI palette so thrdr automatically inherits the user's terminal color scheme
 // (One Dark, Catppuccin, Gruvbox, Nord, etc.), with subtle grayscale surfaces.
@@ -78,6 +80,7 @@ enum Focus {
     TagModal,
     GroupModal,
     SettingsModal,
+    KeybindsModal,
     ExportModal,
     ImportModal,
     OpenWithModal,
@@ -691,6 +694,10 @@ struct App {
     settings: Settings,
     settings_path: PathBuf,
     settings_selected: usize,
+    keybinds_selected: usize,
+    keybinds_scroll: usize,
+    keybinds_capturing: bool,
+    keybinds_error: Option<String>,
     query: String,
     filters: Filters,
     hits: Vec<SearchHit>,
@@ -762,6 +769,10 @@ impl App {
             settings: opts.settings,
             settings_path: opts.settings_path,
             settings_selected: 0,
+            keybinds_selected: 0,
+            keybinds_scroll: 0,
+            keybinds_capturing: false,
+            keybinds_error: None,
             query: opts.initial_query,
             filters,
             hits: Vec::new(),
@@ -1072,8 +1083,23 @@ impl App {
                     self.refresh_hits();
                 }
             }
+            5 if delta >= 0 => self.open_keybinds_modal(),
             _ => {}
         }
+    }
+
+    fn open_keybinds_modal(&mut self) {
+        self.keybinds_selected = 0;
+        self.keybinds_scroll = 0;
+        self.keybinds_capturing = false;
+        self.keybinds_error = None;
+        self.focus = Focus::KeybindsModal;
+    }
+
+    fn move_keybinds_selection(&mut self, delta: isize) {
+        let max = (KeyAction::ALL.len() - 1) as isize;
+        self.keybinds_selected = (self.keybinds_selected as isize + delta).clamp(0, max) as usize;
+        self.keybinds_error = None;
     }
 
     fn toggle_star(&mut self) {
@@ -1741,6 +1767,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             handle_settings_key(app, key, ctrl, alt);
             return None;
         }
+        Focus::KeybindsModal => {
+            handle_keybinds_key(app, key, ctrl, alt);
+            return None;
+        }
         Focus::ExportModal => {
             handle_export_key(app, key, ctrl, alt);
             return None;
@@ -1757,11 +1787,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
         _ => {}
     }
 
-    // In Unix terminals, Ctrl+/ sends ASCII 0x1F, which crossterm decodes as Ctrl+'7'
-    // (modern protocols send Ctrl+'/', Windows/others send Ctrl+'_').
-    if ctrl
-        && matches!(key.code, KeyCode::Char('/' | '_' | '7'))
-        && app.focus != Focus::SelectMode
+    if app.focus != Focus::SelectMode
+        && app
+            .settings
+            .keybinds
+            .matches(KeyAction::FindInSession, key)
     {
         if app.focus == Focus::PreviewSearch {
             app.focus = Focus::Sessions;
@@ -1771,39 +1801,78 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
         return None;
     }
 
+    if app.settings.keybinds.matches(KeyAction::TagFilter, key) {
+        app.cycle_tag_filter();
+        return None;
+    }
+    if app.settings.keybinds.matches(KeyAction::ToolFilter, key) {
+        app.filters.tool = Tool::next_filter(app.filters.tool);
+        app.refresh_hits();
+        return None;
+    }
+    if app.settings.keybinds.matches(KeyAction::TimeFilter, key) {
+        app.filters.time_range = app.filters.time_range.next();
+        app.refresh_hits();
+        return None;
+    }
+    if app.settings.keybinds.matches(KeyAction::StarFilter, key) {
+        app.toggle_starred_filter();
+        return None;
+    }
+    if app.settings.keybinds.matches(KeyAction::Folders, key) {
+        if app.show_folders && app.focus == Focus::Folders {
+            app.show_folders = false;
+            app.focus = Focus::Sessions;
+        } else {
+            app.show_folders = true;
+            app.focus = Focus::Folders;
+        }
+        return None;
+    }
+    if app.settings.keybinds.matches(KeyAction::Help, key) {
+        app.open_help_modal();
+        return None;
+    }
+
+    // Sessions-specific remappable actions run before fallback Alt/Ctrl navigation
+    // so custom bindings always take precedence.
+    if app.focus == Focus::Sessions {
+        if app.settings.keybinds.matches(KeyAction::Star, key) {
+            app.toggle_star();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::Tags, key) {
+            app.open_tag_modal();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::Groups, key) {
+            app.open_group_modal();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::Rename, key) {
+            app.open_rename_modal();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::Export, key) {
+            app.enter_select_mode();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::Settings, key) {
+            app.open_settings_modal();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::OpenWith, key) {
+            app.open_open_with_modal();
+            return None;
+        }
+        if app.settings.keybinds.matches(KeyAction::ClearQuery, key) {
+            app.query.clear();
+            app.refresh_hits();
+            return None;
+        }
+    }
+
     match key.code {
-        KeyCode::Tab if shift => {
-            app.cycle_tag_filter();
-            return None;
-        }
-        KeyCode::Tab => {
-            app.filters.tool = Tool::next_filter(app.filters.tool);
-            app.refresh_hits();
-            return None;
-        }
-        KeyCode::BackTab => {
-            app.cycle_tag_filter();
-            return None;
-        }
-        KeyCode::Char('t') if ctrl => {
-            app.filters.time_range = app.filters.time_range.next();
-            app.refresh_hits();
-            return None;
-        }
-        KeyCode::Char('s' | 'S') if alt => {
-            app.toggle_starred_filter();
-            return None;
-        }
-        KeyCode::Char('f') if ctrl => {
-            if app.show_folders && app.focus == Focus::Folders {
-                app.show_folders = false;
-                app.focus = Focus::Sessions;
-            } else {
-                app.show_folders = true;
-                app.focus = Focus::Folders;
-            }
-            return None;
-        }
         KeyCode::PageDown => {
             app.preview_scroll = app.preview_scroll.saturating_add(10);
             return None;
@@ -1832,10 +1901,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             app.jump_group_tab((d as u8 - b'0') as usize);
             return None;
         }
-        KeyCode::F(1) => {
-            app.open_help_modal();
-            return None;
-        }
         _ => {}
     }
 
@@ -1844,25 +1909,31 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
         | Focus::TagModal
         | Focus::GroupModal
         | Focus::SettingsModal
+        | Focus::KeybindsModal
         | Focus::ExportModal
         | Focus::ImportModal
         | Focus::OpenWithModal
         | Focus::HelpModal => {}
-        Focus::SelectMode => match key.code {
-            KeyCode::Esc => app.exit_select_mode(),
-            KeyCode::Char('e') if ctrl => app.exit_select_mode(),
-            KeyCode::Up => app.move_session(-1),
-            KeyCode::Down => app.move_session(1),
-            KeyCode::Char('k') if !alt => app.move_session(-1),
-            KeyCode::Char('j') if !alt => app.move_session(1),
-            KeyCode::Char('p') if ctrl => app.move_session(-1),
-            KeyCode::Char('n') if ctrl => app.move_session(1),
-            KeyCode::Char(' ') if !ctrl && !alt => app.toggle_mark_current(),
-            KeyCode::Char('a') if !ctrl && !alt => app.toggle_mark_all_filtered(),
-            KeyCode::Enter => app.open_export_modal(),
-            KeyCode::Char('i') if !ctrl && !alt => app.open_import_modal(),
-            _ => {}
-        },
+        Focus::SelectMode => {
+            if app.settings.keybinds.matches(KeyAction::Export, key) {
+                app.exit_select_mode();
+                return None;
+            }
+            match key.code {
+                KeyCode::Esc => app.exit_select_mode(),
+                KeyCode::Up => app.move_session(-1),
+                KeyCode::Down => app.move_session(1),
+                KeyCode::Char('k') if !alt => app.move_session(-1),
+                KeyCode::Char('j') if !alt => app.move_session(1),
+                KeyCode::Char('p') if ctrl => app.move_session(-1),
+                KeyCode::Char('n') if ctrl => app.move_session(1),
+                KeyCode::Char(' ') if !ctrl && !alt => app.toggle_mark_current(),
+                KeyCode::Char('a') if !ctrl && !alt => app.toggle_mark_all_filtered(),
+                KeyCode::Enter => app.open_export_modal(),
+                KeyCode::Char('i') if !ctrl && !alt => app.open_import_modal(),
+                _ => {}
+            }
+        }
         Focus::PreviewSearch => match key.code {
             KeyCode::Esc => {
                 app.preview_query.clear();
@@ -1903,17 +1974,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             KeyCode::Down => app.move_session(1),
             KeyCode::Char('p' | 'k') if ctrl => app.move_session(-1),
             KeyCode::Char('n' | 'j') if ctrl => app.move_session(1),
-            KeyCode::Char('r') if ctrl => app.open_rename_modal(),
-            KeyCode::Char('s') if ctrl => app.toggle_star(),
-            KeyCode::Char('g') if ctrl => app.open_tag_modal(),
-            KeyCode::Char('g' | 'G') if alt => app.open_group_modal(),
-            KeyCode::Char('e') if ctrl => app.enter_select_mode(),
-            KeyCode::Char('o') if ctrl => app.open_settings_modal(),
-            KeyCode::Char('x') if ctrl => app.open_open_with_modal(),
-            KeyCode::Char('w') if ctrl => {
-                app.query.clear();
-                app.refresh_hits();
-            }
             // Match Shift+Enter (Kitty/modifyOtherKeys), Alt+Enter (\x1b\r from terminal Shift+Enter bindings), and Ctrl+Enter.
             KeyCode::Enter if shift || alt || ctrl => app.open_open_with_modal(),
             KeyCode::Enter => {
@@ -1953,8 +2013,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
 }
 
 fn handle_help_key(app: &mut App, key: KeyEvent, ctrl: bool) {
+    if app.settings.keybinds.matches(KeyAction::Help, key) {
+        app.focus = Focus::Sessions;
+        return;
+    }
     match key.code {
-        KeyCode::Esc | KeyCode::Enter | KeyCode::F(1) => app.focus = Focus::Sessions,
+        KeyCode::Esc | KeyCode::Enter => app.focus = Focus::Sessions,
         KeyCode::Char('q' | '?') if !ctrl => app.focus = Focus::Sessions,
         KeyCode::Down | KeyCode::Char('j') => {
             app.help_scroll = app.help_scroll.saturating_add(1);
@@ -1979,10 +2043,13 @@ fn handle_help_key(app: &mut App, key: KeyEvent, ctrl: bool) {
 }
 
 fn handle_settings_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    if app.settings.keybinds.matches(KeyAction::Settings, key) {
+        app.focus = Focus::Sessions;
+        return;
+    }
     match key.code {
         KeyCode::Esc => app.focus = Focus::Sessions,
         KeyCode::Char('q') if !ctrl && !alt => app.focus = Focus::Sessions,
-        KeyCode::Char('o') if ctrl => app.focus = Focus::Sessions,
         KeyCode::Up => app.move_settings_selection(-1),
         KeyCode::Down => app.move_settings_selection(1),
         KeyCode::Char('k') if !alt => app.move_settings_selection(-1),
@@ -1998,15 +2065,82 @@ fn handle_settings_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
     }
 }
 
+fn handle_keybinds_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    if app.keybinds_capturing {
+        if key.code == KeyCode::Esc {
+            app.keybinds_capturing = false;
+            return;
+        }
+        let action = KeyAction::ALL[app.keybinds_selected];
+        let Some(spec) = KeySpec::from_event(key) else {
+            app.keybinds_capturing = false;
+            app.keybinds_error = Some("Use Ctrl/Alt + key, Tab, or F1-F12".to_string());
+            return;
+        };
+        if let Some(other) = app.settings.keybinds.find_conflict(action, spec) {
+            app.keybinds_capturing = false;
+            app.keybinds_error = Some(format!("Already bound to {}", other.label()));
+            return;
+        }
+        app.settings.keybinds.set(action, spec);
+        app.save_settings();
+        app.keybinds_capturing = false;
+        app.keybinds_error = None;
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc => {
+            app.keybinds_error = None;
+            app.focus = Focus::SettingsModal;
+        }
+        KeyCode::Char('q') if !ctrl && !alt => {
+            app.keybinds_error = None;
+            app.focus = Focus::SettingsModal;
+        }
+        KeyCode::Up => app.move_keybinds_selection(-1),
+        KeyCode::Down => app.move_keybinds_selection(1),
+        KeyCode::Char('k') if !alt => app.move_keybinds_selection(-1),
+        KeyCode::Char('j') if !alt => app.move_keybinds_selection(1),
+        KeyCode::Char('p') if ctrl => app.move_keybinds_selection(-1),
+        KeyCode::Char('n') if ctrl => app.move_keybinds_selection(1),
+        KeyCode::Enter => {
+            app.keybinds_error = None;
+            app.keybinds_capturing = true;
+        }
+        KeyCode::Backspace | KeyCode::Delete => {
+            let action = KeyAction::ALL[app.keybinds_selected];
+            app.settings.keybinds.reset(action);
+            app.save_settings();
+            app.keybinds_error = None;
+        }
+        KeyCode::Char('r') if !ctrl && !alt => {
+            let action = KeyAction::ALL[app.keybinds_selected];
+            app.settings.keybinds.reset(action);
+            app.save_settings();
+            app.keybinds_error = None;
+        }
+        KeyCode::Char('w') if ctrl => {
+            app.settings.keybinds.reset_all();
+            app.save_settings();
+            app.keybinds_error = None;
+        }
+        _ => {}
+    }
+}
+
 fn handle_open_with_key(
     app: &mut App,
     key: KeyEvent,
     ctrl: bool,
     alt: bool,
 ) -> Option<Option<LaunchAction>> {
+    if app.settings.keybinds.matches(KeyAction::OpenWith, key) {
+        app.focus = Focus::Sessions;
+        return None;
+    }
     match key.code {
         KeyCode::Esc => app.focus = Focus::Sessions,
-        KeyCode::Char('x') if ctrl => app.focus = Focus::Sessions,
         KeyCode::Char('q') if !ctrl && !alt => app.focus = Focus::Sessions,
         KeyCode::Up => app.move_open_with_selection(-1),
         KeyCode::Down => app.move_open_with_selection(1),
@@ -2405,6 +2539,7 @@ fn render(frame: &mut Frame, app: &mut App) {
         Focus::TagModal => render_tag_modal(frame, app),
         Focus::GroupModal => render_group_modal(frame, app),
         Focus::SettingsModal => render_settings_modal(frame, app),
+        Focus::KeybindsModal => render_keybinds_modal(frame, app),
         Focus::ExportModal => render_export_modal(frame, app),
         Focus::ImportModal => render_import_modal(frame, app),
         Focus::OpenWithModal => render_open_with_modal(frame, app),
@@ -3323,73 +3458,99 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
-    let pairs: &[(&str, &str)] = match app.focus {
-        Focus::Sessions => &[
-            ("⏎", "resume"),
-            ("⇧⏎", "open"),
-            ("^S", "star"),
-            ("^G", "tags"),
-            ("^O", "settings"),
-            ("?", "keys"),
+    let kb = &app.settings.keybinds;
+    let pairs: Vec<(String, &'static str)> = match app.focus {
+        Focus::Sessions => vec![
+            ("⏎".to_string(), "resume"),
+            ("⇧⏎".to_string(), "open"),
+            (kb.label(KeyAction::Star), "star"),
+            (kb.label(KeyAction::Tags), "tags"),
+            (kb.label(KeyAction::Settings), "settings"),
+            ("?".to_string(), "keys"),
         ],
-        Focus::SelectMode => &[
-            ("↑↓/jk", "move"),
-            ("Space", "toggle"),
-            ("a", "all"),
-            ("⏎", "export"),
-            ("i", "import"),
-            ("Esc", "cancel"),
+        Focus::SelectMode => vec![
+            ("↑↓/jk".to_string(), "move"),
+            ("Space".to_string(), "toggle"),
+            ("a".to_string(), "all"),
+            ("⏎".to_string(), "export"),
+            ("i".to_string(), "import"),
+            ("Esc".to_string(), "cancel"),
         ],
-        Focus::Folders => &[
-            ("↑↓/jk", "move"),
-            ("⏎", "filter"),
-            ("Esc", "back"),
-            ("^F", "close"),
+        Focus::Folders => vec![
+            ("↑↓/jk".to_string(), "move"),
+            ("⏎".to_string(), "filter"),
+            ("Esc".to_string(), "back"),
+            (kb.label(KeyAction::Folders), "close"),
         ],
-        Focus::PreviewSearch => &[
-            ("⏎/↓/^n", "next"),
-            ("↑/^p", "prev"),
-            ("Alt+jk", "scroll"),
-            ("Esc", "back"),
+        Focus::PreviewSearch => vec![
+            ("⏎/↓/^n".to_string(), "next"),
+            ("↑/^p".to_string(), "prev"),
+            ("Alt+jk".to_string(), "scroll"),
+            ("Esc".to_string(), "back"),
         ],
-        Focus::RenameModal => &[("⏎", "save"), ("^W", "reset"), ("Esc", "cancel")],
-        Focus::TagModal => &[
-            ("↑↓", "select"),
-            ("⏎/Space", "toggle"),
-            ("←→", "color"),
-            ("^D", "delete"),
-            ("Esc", "done"),
+        Focus::RenameModal => vec![
+            ("⏎".to_string(), "save"),
+            ("^W".to_string(), "reset"),
+            ("Esc".to_string(), "cancel"),
         ],
-        Focus::GroupModal => &[
-            ("↑↓", "select"),
-            ("⏎", "assign"),
-            ("^D", "delete"),
-            ("Esc", "done"),
+        Focus::TagModal => vec![
+            ("↑↓".to_string(), "select"),
+            ("⏎/Space".to_string(), "toggle"),
+            ("←→".to_string(), "color"),
+            ("^D".to_string(), "delete"),
+            ("Esc".to_string(), "done"),
         ],
-        Focus::SettingsModal => &[
-            ("↑↓", "select"),
-            ("⏎/←→", "toggle"),
-            ("Esc", "done"),
+        Focus::GroupModal => vec![
+            ("↑↓".to_string(), "select"),
+            ("⏎".to_string(), "assign"),
+            ("^D".to_string(), "delete"),
+            ("Esc".to_string(), "done"),
         ],
-        Focus::ExportModal => &[("⏎", "export"), ("^W", "clear"), ("Esc", "back")],
-        Focus::ImportModal => &[
-            ("⏎", "open/import"),
-            ("↑↓", "pick"),
-            ("⌫", "up"),
-            ("Tab", "mode"),
-            ("^W", "clear"),
-            ("Esc", "cancel"),
+        Focus::SettingsModal => vec![
+            ("↑↓".to_string(), "select"),
+            ("⏎/←→".to_string(), "toggle"),
+            ("Esc".to_string(), "done"),
         ],
-        Focus::OpenWithModal => &[("↑↓", "select"), ("⏎", "open"), ("Esc", "cancel")],
-        Focus::HelpModal => &[("↑↓", "scroll"), ("Esc", "close")],
+        Focus::KeybindsModal if app.keybinds_capturing => vec![
+            ("Esc".to_string(), "cancel"),
+        ],
+        Focus::KeybindsModal => vec![
+            ("↑↓".to_string(), "select"),
+            ("⏎".to_string(), "rebind"),
+            ("r".to_string(), "reset"),
+            ("^W".to_string(), "reset all"),
+            ("Esc".to_string(), "back"),
+        ],
+        Focus::ExportModal => vec![
+            ("⏎".to_string(), "export"),
+            ("^W".to_string(), "clear"),
+            ("Esc".to_string(), "back"),
+        ],
+        Focus::ImportModal => vec![
+            ("⏎".to_string(), "open/import"),
+            ("↑↓".to_string(), "pick"),
+            ("⌫".to_string(), "up"),
+            ("Tab".to_string(), "mode"),
+            ("^W".to_string(), "clear"),
+            ("Esc".to_string(), "cancel"),
+        ],
+        Focus::OpenWithModal => vec![
+            ("↑↓".to_string(), "select"),
+            ("⏎".to_string(), "open"),
+            ("Esc".to_string(), "cancel"),
+        ],
+        Focus::HelpModal => vec![
+            ("↑↓".to_string(), "scroll"),
+            ("Esc".to_string(), "close"),
+        ],
     };
 
     let max_w = area.width as usize;
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1usize;
-    for (i, (key, desc)) in pairs.iter().enumerate() {
+    for (i, (key, desc)) in pairs.into_iter().enumerate() {
         let sep_w = if i > 0 { 2 } else { 0 };
-        let item_w = display_width(key) + 1 + display_width(desc);
+        let item_w = display_width(&key) + 1 + display_width(desc);
         if used + sep_w + item_w > max_w {
             break;
         }
@@ -3398,7 +3559,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             used += 2;
         }
         spans.push(Span::styled(
-            (*key).to_string(),
+            key,
             Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
         ));
         spans.push(Span::styled(format!(" {desc}"), Style::default().fg(COL_DIM)));
@@ -3507,6 +3668,24 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
                 Style::default().fg(COL_DIM)
             },
         ),
+        {
+            let custom = app.settings.keybinds.custom_count();
+            if custom > 0 {
+                (
+                    "Keybindings",
+                    format!("{custom} custom →"),
+                    Style::default()
+                        .fg(COL_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (
+                    "Keybindings",
+                    "edit →".to_string(),
+                    Style::default().fg(COL_MUTED),
+                )
+            }
+        },
     ];
 
     let mut lines = Vec::with_capacity(SETTINGS_COUNT + 2);
@@ -4314,75 +4493,241 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_keybinds_modal(frame: &mut Frame, app: &mut App) {
+    let actions = KeyAction::ALL;
+    let max_rows = frame.area().height.saturating_sub(10).clamp(4, 15) as usize;
+    let visible_rows = actions.len().min(max_rows);
+    let extra_err = usize::from(app.keybinds_error.is_some());
+    let height = (visible_rows + 4 + extra_err) as u16;
+    let width = frame.area().width.saturating_sub(4).clamp(46, 62);
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![
+        Span::styled(
+            " Keybindings ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("· customize ", Style::default().fg(COL_DIM)),
+    ]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    if app.keybinds_selected < app.keybinds_scroll {
+        app.keybinds_scroll = app.keybinds_selected;
+    } else if app.keybinds_selected >= app.keybinds_scroll + visible_rows {
+        app.keybinds_scroll = app.keybinds_selected + 1 - visible_rows;
+    }
+
+    let start = app.keybinds_scroll;
+    let end = (start + visible_rows).min(actions.len());
+    let mut lines = Vec::with_capacity(visible_rows + 3);
+
+    for (offset, &action) in actions[start..end].iter().enumerate() {
+        let row_idx = start + offset;
+        let is_sel = row_idx == app.keybinds_selected;
+        let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+        let fill = apply_bg(Style::default(), bg);
+        let marker = if is_sel {
+            Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+        } else {
+            Span::raw(" ")
+        };
+
+        let (key_text, key_style) = if is_sel && app.keybinds_capturing {
+            (
+                " press key… ".to_string(),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COL_STAR)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            let label = format!(" {} ", app.settings.keybinds.label(action));
+            let style = if app.settings.keybinds.is_customized(action) {
+                apply_bg(
+                    Style::default()
+                        .fg(COL_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                    bg,
+                )
+            } else {
+                apply_bg(
+                    Style::default().fg(if is_sel { Color::White } else { COL_DIM }),
+                    bg,
+                )
+            };
+            (label, style)
+        };
+
+        let key_w = display_width(&key_text);
+        let label_budget = inner_w.saturating_sub(3 + key_w);
+        let action_label = truncate_width(action.label(), label_budget);
+        let label_w = display_width(&action_label);
+        let gap = inner_w.saturating_sub(2 + label_w + key_w);
+
+        let label_style = apply_bg(
+            if is_sel {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_MUTED)
+            },
+            bg,
+        );
+
+        let mut spans = vec![
+            marker,
+            Span::styled(" ", fill),
+            Span::styled(action_label, label_style),
+        ];
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), fill));
+        }
+        spans.push(Span::styled(key_text, key_style));
+        lines.push(Line::from(spans));
+    }
+
+    if let Some(err) = &app.keybinds_error {
+        lines.push(Line::from(Span::styled(
+            truncate_width(err, inner_w),
+            Style::default().fg(Color::Red),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    )));
+    let hint_pairs: &[(&str, &str)] = if app.keybinds_capturing {
+        &[("press key", "bind"), ("Esc", "cancel")]
+    } else {
+        &[
+            ("⏎", "rebind"),
+            ("r", "reset"),
+            ("^W", "reset all"),
+            ("Esc", "back"),
+        ]
+    };
+    lines.push(Line::from(hint_spans(hint_pairs)));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    if actions.len() > visible_rows {
+        let max_scroll = actions.len().saturating_sub(visible_rows);
+        let mut sb_state = ScrollbarState::new(max_scroll + 1).position(app.keybinds_scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(Color::Indexed(237)))
+            .thumb_style(Style::default().fg(COL_DIM));
+        let sb_area = Rect {
+            x: popup.x + popup.width.saturating_sub(1),
+            y: popup.y + 1,
+            width: 1,
+            height: visible_rows as u16,
+        };
+        frame.render_stateful_widget(scrollbar, sb_area, &mut sb_state);
+    }
+}
+
 fn render_help_modal(frame: &mut Frame, app: &mut App) {
-    let sections: &[(&str, &[(&str, &str)])] = &[
+    let kb = &app.settings.keybinds;
+    let sections: Vec<(&str, Vec<(String, &'static str)>)> = vec![
         (
             "Navigation",
-            &[
-                ("↑↓ / ^j ^k", "Move selection"),
-                ("⏎", "Resume session"),
-                ("⇧⏎ / ^X", "Open with / handoff"),
-                ("Alt+jk / Alt+↑↓", "Scroll preview"),
-                ("Esc", "Clear search / filters / quit"),
+            vec![
+                ("↑↓ / ^j ^k".to_string(), "Move selection"),
+                ("⏎".to_string(), "Resume session"),
+                (
+                    format!("⇧⏎ / {}", kb.label(KeyAction::OpenWith)),
+                    KeyAction::OpenWith.label(),
+                ),
+                ("Alt+jk / Alt+↑↓".to_string(), "Scroll preview"),
+                ("Esc".to_string(), "Clear search / filters / quit"),
             ],
         ),
         (
             "Organize",
-            &[
-                ("^S", "Star / unstar session"),
-                ("^G", "Tags (create, toggle, color)"),
-                ("Alt+g", "Groups (create, assign, delete)"),
-                ("^R", "Rename session (thrdr only)"),
-                ("^E", "Select mode (export / import)"),
+            vec![
+                (kb.label(KeyAction::Star), KeyAction::Star.label()),
+                (kb.label(KeyAction::Tags), KeyAction::Tags.label()),
+                (kb.label(KeyAction::Groups), KeyAction::Groups.label()),
+                (kb.label(KeyAction::Rename), KeyAction::Rename.label()),
+                (kb.label(KeyAction::Export), KeyAction::Export.label()),
             ],
         ),
         (
             "Filter & Search",
-            &[
-                ("Tab", "Cycle tool filter"),
-                ("⇧Tab", "Cycle tag filter"),
-                ("Alt+s", "Toggle starred-only filter"),
-                ("Alt+hl / Alt+1-9", "Switch group tab"),
-                ("^F", "Toggle folder browser"),
-                ("^T", "Cycle time range"),
-                ("^/", "Search within session"),
-                ("^W", "Clear search query"),
+            vec![
+                (
+                    kb.label(KeyAction::ToolFilter),
+                    KeyAction::ToolFilter.label(),
+                ),
+                (kb.label(KeyAction::TagFilter), KeyAction::TagFilter.label()),
+                (
+                    kb.label(KeyAction::StarFilter),
+                    KeyAction::StarFilter.label(),
+                ),
+                ("Alt+hl / Alt+1-9".to_string(), "Switch group tab"),
+                (kb.label(KeyAction::Folders), KeyAction::Folders.label()),
+                (
+                    kb.label(KeyAction::TimeFilter),
+                    KeyAction::TimeFilter.label(),
+                ),
+                (
+                    kb.label(KeyAction::FindInSession),
+                    KeyAction::FindInSession.label(),
+                ),
+                (
+                    kb.label(KeyAction::ClearQuery),
+                    KeyAction::ClearQuery.label(),
+                ),
             ],
         ),
         (
             "App",
-            &[
-                ("^O", "Settings"),
-                ("? / F1", "Keybindings help"),
-                ("^C", "Quit"),
+            vec![
+                (kb.label(KeyAction::Settings), KeyAction::Settings.label()),
+                (
+                    format!("? / {}", kb.label(KeyAction::Help)),
+                    KeyAction::Help.label(),
+                ),
+                ("^C".to_string(), "Quit"),
             ],
         ),
     ];
 
     let mut content: Vec<Line> = Vec::new();
-    for (s_idx, (heading, entries)) in sections.iter().enumerate() {
+    for (s_idx, (heading, entries)) in sections.into_iter().enumerate() {
         if s_idx > 0 {
             content.push(Line::raw(""));
         }
         content.push(Line::from(Span::styled(
-            (*heading).to_string(),
+            heading.to_string(),
             Style::default()
                 .fg(COL_ACCENT)
                 .add_modifier(Modifier::BOLD),
         )));
-        for (key, desc) in *entries {
-            let key_w = display_width(key);
+        for (key, desc) in entries {
+            let key_w = display_width(&key);
             let pad = 18usize.saturating_sub(key_w).max(2);
             content.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
-                    (*key).to_string(),
+                    key,
                     Style::default()
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" ".repeat(pad)),
-                Span::styled((*desc).to_string(), Style::default().fg(COL_MUTED)),
+                Span::styled(desc.to_string(), Style::default().fg(COL_MUTED)),
             ]));
         }
     }
@@ -5707,6 +6052,82 @@ mod tests {
 
         handle_key(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::HelpModal);
+    }
+
+    #[test]
+    fn custom_keybindings_editor_rebind_conflict_and_persist() {
+        let mut app = sample_app("Keybind test", "keybinds_ui");
+        let _ = std::fs::remove_file(&app.settings_path);
+        let _ = std::fs::remove_file(&app.meta_path);
+
+        // Open Settings -> move to Keybindings (index 5) -> Enter opens KeybindsModal.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::SettingsModal);
+        for _ in 0..5 {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::KeybindsModal);
+        assert_eq!(KeyAction::ALL[app.keybinds_selected], KeyAction::Star);
+
+        // Trying to bind a conflicting key (Ctrl+G, used by Tags) reports an error and leaves Star unchanged.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.keybinds_capturing);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(!app.keybinds_capturing);
+        assert!(app.keybinds_error.as_deref().is_some_and(|e| e.contains("Already bound")));
+        assert_eq!(
+            app.settings.keybinds.get(KeyAction::Star),
+            KeyAction::Star.default_key()
+        );
+
+        // Rebind Star to Alt+b -> persists to config.json and renders in footer + help.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert!(!app.keybinds_capturing);
+        assert!(app.keybinds_error.is_none());
+        assert_eq!(app.settings.keybinds.label(KeyAction::Star), "Alt+b");
+
+        let reloaded = Settings::load(&app.settings_path);
+        assert_eq!(reloaded.keybinds.label(KeyAction::Star), "Alt+b");
+
+        // Render keybinds modal cleanly, then Esc -> Settings ("1 custom →") -> Esc -> Sessions.
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Alt+b"));
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::SettingsModal);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("1 custom →"));
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Alt+b star"));
+
+        // Old Ctrl+S no longer stars; new Alt+b stars!
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.sessions[0].starred);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert!(app.sessions[0].starred);
+
+        // Help modal reflects remapped binding dynamically.
+        handle_key(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Alt+b"));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Reset all via Ctrl+W in KeybindsModal restores Ctrl+S.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::KeybindsModal);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(app.settings.keybinds.is_default());
+
+        let _ = std::fs::remove_file(&app.settings_path);
+        let _ = std::fs::remove_file(&app.meta_path);
     }
 
     fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
