@@ -21,20 +21,21 @@ use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume;
 use crate::search::{self, Filters, MatchLoc, SearchHit};
 
-// Muted, terminal-theme-friendly palette (works well across dark themes).
+// Semantic ANSI palette so thrdr automatically inherits the user's terminal color scheme
+// (One Dark, Catppuccin, Gruvbox, Nord, etc.), with subtle grayscale surfaces.
 const COL_BORDER: Color = Color::Indexed(239);
-const COL_BORDER_FOCUS: Color = Color::Indexed(75);
-const COL_DIM: Color = Color::Indexed(243);
-const COL_MUTED: Color = Color::Indexed(248);
+const COL_BORDER_FOCUS: Color = Color::Cyan;
+const COL_DIM: Color = Color::DarkGray;
+const COL_MUTED: Color = Color::Gray;
 const COL_SEL_BG: Color = Color::Indexed(236);
-const COL_CODE_BG: Color = Color::Indexed(234);
-const COL_CODE_FG: Color = Color::Indexed(189);
-const COL_HEADING: Color = Color::Indexed(117);
-const COL_QUOTE: Color = Color::Indexed(246);
-const COL_ACCENT: Color = Color::Indexed(75);
-const COL_MATCH_BG: Color = Color::Indexed(160);
-const COL_USER: Color = Color::Indexed(81);
-const COL_ASSISTANT: Color = Color::Indexed(114);
+const COL_CODE_BG: Color = Color::Indexed(235);
+const COL_CODE_FG: Color = Color::Gray;
+const COL_HEADING: Color = Color::Blue;
+const COL_QUOTE: Color = Color::DarkGray;
+const COL_ACCENT: Color = Color::Cyan;
+const COL_MATCH_BG: Color = Color::Red;
+const COL_USER: Color = Color::Cyan;
+const COL_ASSISTANT: Color = Color::Green;
 const COL_BAR_BG: Color = Color::Indexed(235);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,7 +1162,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
             bar_spans.push(Span::styled(
                 count_text,
                 Style::default()
-                    .fg(Color::Indexed(215))
+                    .fg(Color::Yellow)
                     .bg(COL_BAR_BG)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -1347,10 +1348,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
 fn tool_color(tool: Tool) -> Color {
     match tool {
-        Tool::Claude => Color::Indexed(215),
-        Tool::Codex => Color::Indexed(114),
-        Tool::Agy => Color::Indexed(81),
-        Tool::Omp => Color::Indexed(177),
+        Tool::Claude => Color::Yellow,
+        Tool::Codex => Color::Green,
+        Tool::Agy => Color::Cyan,
+        Tool::Omp => Color::Magenta,
     }
 }
 
@@ -1471,7 +1472,7 @@ fn render_markdown_spans(
 
     let hi = match_style();
     let bold_style = base_style.fg(Color::White).add_modifier(Modifier::BOLD);
-    let inline_code_style = Style::default().fg(Color::Indexed(222)).bg(COL_SEL_BG);
+    let inline_code_style = Style::default().fg(Color::Yellow).bg(COL_SEL_BG);
 
     let mut spans = Vec::new();
     let mut idx = 0;
