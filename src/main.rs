@@ -12,6 +12,7 @@ use clap::Parser;
 
 use crate::meta::{MetaStore, Settings};
 use crate::model::{Session, Tool};
+use crate::resume::LaunchAction;
 use crate::search::Filters;
 use crate::transfer::ImportMode;
 use crate::tui::RunOptions;
@@ -188,6 +189,8 @@ fn main() {
     let mut sessions = discover::load_all(&home, None, settings.show_subagents);
     meta.apply_to_sessions(&mut sessions);
 
+    let handoff_base = transfer::data_dir_from_meta(&meta_path, &home);
+
     let opts = RunOptions {
         sessions,
         home,
@@ -201,11 +204,28 @@ fn main() {
     };
 
     match tui::run(opts) {
-        Ok(Some(session)) => {
+        Ok(Some(LaunchAction::Resume(session))) => {
             if let Err(err) = resume::resume_session(&session) {
                 eprintln!(
                     "thrdr: failed to run `{}`: {err}",
                     resume::command_preview(&session)
+                );
+                std::process::exit(1);
+            }
+        }
+        Ok(Some(LaunchAction::Handoff { session, target })) => {
+            let transcript_path = match transfer::write_handoff_transcript(&session, &handoff_base)
+            {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("thrdr: failed to write handoff transcript: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = resume::handoff_session(&session, target, &transcript_path) {
+                eprintln!(
+                    "thrdr: failed to run `{}`: {err}",
+                    resume::handoff_command_preview(target, &transcript_path)
                 );
                 std::process::exit(1);
             }

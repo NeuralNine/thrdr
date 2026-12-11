@@ -16,6 +16,8 @@ pub enum Tool {
 }
 
 impl Tool {
+    pub const ALL: [Tool; 4] = [Tool::Claude, Tool::Codex, Tool::Agy, Tool::Omp];
+
     pub fn next_filter(current: Option<Tool>) -> Option<Tool> {
         match current {
             None => Some(Tool::Claude),

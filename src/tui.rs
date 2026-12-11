@@ -23,7 +23,7 @@ use ratatui::{Frame, Terminal};
 use crate::discover;
 use crate::meta::{MetaStore, Settings, TagColor, normalize_tag};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
-use crate::resume;
+use crate::resume::{self, LaunchAction};
 use crate::search::{self, Filters, MatchLoc, SearchHit};
 use crate::transfer::{self, ImportMode};
 
@@ -70,6 +70,7 @@ enum Focus {
     SettingsModal,
     ExportModal,
     ImportModal,
+    OpenWithModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +579,9 @@ struct App {
     import_input: TextInput,
     import_mode: ImportMode,
     import_error: Option<String>,
+    available_tools: Vec<Tool>,
+    open_with_tools: Vec<Tool>,
+    open_with_selected: usize,
     status_msg: Option<(String, bool)>,
 }
 
@@ -631,6 +635,9 @@ impl App {
             import_input: TextInput::default(),
             import_mode: ImportMode::Native,
             import_error: None,
+            available_tools: resume::available_tools(),
+            open_with_tools: Vec::new(),
+            open_with_selected: 0,
             status_msg: None,
         };
         app.refresh_hits();
@@ -745,6 +752,32 @@ impl App {
 
     fn open_settings_modal(&mut self) {
         self.focus = Focus::SettingsModal;
+    }
+
+    fn open_open_with_modal(&mut self) {
+        let Some(idx) = self.selected_session_idx() else {
+            return;
+        };
+        let orig = self.sessions[idx].tool;
+        let mut tools = Vec::with_capacity(self.available_tools.len() + 1);
+        tools.push(orig);
+        for &tool in &self.available_tools {
+            if tool != orig {
+                tools.push(tool);
+            }
+        }
+        self.open_with_tools = tools;
+        self.open_with_selected = 0;
+        self.focus = Focus::OpenWithModal;
+    }
+
+    fn move_open_with_selection(&mut self, delta: isize) {
+        if self.open_with_tools.is_empty() {
+            return;
+        }
+        let max = (self.open_with_tools.len() - 1) as isize;
+        self.open_with_selected =
+            (self.open_with_selected as isize + delta).clamp(0, max) as usize;
     }
 
     fn move_settings_selection(&mut self, delta: isize) {
@@ -1178,8 +1211,8 @@ fn build_folder_list(sessions: &[Session], include_subagents: bool) -> Vec<(Opti
     items
 }
 
-/// Launch the interactive TUI. Returns `Some(session)` if the user pressed Enter to resume.
-pub fn run(opts: RunOptions) -> io::Result<Option<Session>> {
+/// Launch the interactive TUI. Returns `Some(action)` if the user chose to resume or hand off a session.
+pub fn run(opts: RunOptions) -> io::Result<Option<LaunchAction>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -1199,7 +1232,7 @@ pub fn run(opts: RunOptions) -> io::Result<Option<Session>> {
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-) -> io::Result<Option<Session>> {
+) -> io::Result<Option<LaunchAction>> {
     loop {
         app.poll_background();
         terminal.draw(|frame| render(frame, app))?;
@@ -1221,8 +1254,8 @@ fn event_loop(
     }
 }
 
-/// Returns `Some(None)` to quit, `Some(Some(session))` to resume, or `None` to keep running.
-fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
+/// Returns `Some(None)` to quit, `Some(Some(action))` to launch an agent, or `None` to keep running.
+fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1255,6 +1288,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             handle_import_key(app, key, ctrl, alt);
             return None;
         }
+        Focus::OpenWithModal => return handle_open_with_key(app, key, ctrl, alt),
         _ => {}
     }
 
@@ -1321,7 +1355,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
         | Focus::TagModal
         | Focus::SettingsModal
         | Focus::ExportModal
-        | Focus::ImportModal => {}
+        | Focus::ImportModal
+        | Focus::OpenWithModal => {}
         Focus::SelectMode => match key.code {
             KeyCode::Esc => app.exit_select_mode(),
             KeyCode::Char('e') if ctrl => app.exit_select_mode(),
@@ -1381,13 +1416,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             KeyCode::Char('g') if ctrl => app.open_tag_modal(),
             KeyCode::Char('e') if ctrl => app.enter_select_mode(),
             KeyCode::Char('o') if ctrl => app.open_settings_modal(),
+            KeyCode::Char('x') if ctrl => app.open_open_with_modal(),
             KeyCode::Char('w') if ctrl => {
                 app.query.clear();
                 app.refresh_hits();
             }
+            KeyCode::Enter if shift => app.open_open_with_modal(),
             KeyCode::Enter => {
                 if let Some(idx) = app.selected_session_idx() {
-                    return Some(Some(app.sessions[idx].clone()));
+                    return Some(Some(LaunchAction::Resume(app.sessions[idx].clone())));
                 }
             }
             KeyCode::Esc => {
@@ -1436,6 +1473,38 @@ fn handle_settings_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
         KeyCode::Char(' ') if !ctrl && !alt => app.step_selected_setting(1),
         _ => {}
     }
+}
+
+fn handle_open_with_key(
+    app: &mut App,
+    key: KeyEvent,
+    ctrl: bool,
+    alt: bool,
+) -> Option<Option<LaunchAction>> {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Sessions,
+        KeyCode::Char('x') if ctrl => app.focus = Focus::Sessions,
+        KeyCode::Char('q') if !ctrl && !alt => app.focus = Focus::Sessions,
+        KeyCode::Up => app.move_open_with_selection(-1),
+        KeyCode::Down => app.move_open_with_selection(1),
+        KeyCode::Char('k') if !alt => app.move_open_with_selection(-1),
+        KeyCode::Char('j') if !alt => app.move_open_with_selection(1),
+        KeyCode::Char('p') if ctrl => app.move_open_with_selection(-1),
+        KeyCode::Char('n') if ctrl => app.move_open_with_selection(1),
+        KeyCode::Enter => {
+            if let Some(idx) = app.selected_session_idx()
+                && let Some(&target) = app.open_with_tools.get(app.open_with_selected)
+            {
+                let session = app.sessions[idx].clone();
+                if target == session.tool {
+                    return Some(Some(LaunchAction::Resume(session)));
+                }
+                return Some(Some(LaunchAction::Handoff { session, target }));
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn handle_rename_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
@@ -1650,6 +1719,7 @@ fn render(frame: &mut Frame, app: &mut App) {
         Focus::SettingsModal => render_settings_modal(frame, app),
         Focus::ExportModal => render_export_modal(frame, app),
         Focus::ImportModal => render_import_modal(frame, app),
+        Focus::OpenWithModal => render_open_with_modal(frame, app),
         _ => {}
     }
 }
@@ -2428,6 +2498,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Focus::Sessions => &[
             ("↑↓", "move"),
             ("⏎", "resume"),
+            ("^X", "open with"),
             ("Tab", "tool"),
             ("⇧Tab", "tag"),
             ("^F", "dirs"),
@@ -2480,6 +2551,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("^W", "clear"),
             ("Esc", "cancel"),
         ],
+        Focus::OpenWithModal => &[("↑↓", "select"), ("⏎", "open"), ("Esc", "cancel")],
     };
 
     let max_w = area.width as usize;
@@ -2637,6 +2709,105 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
         ("↑↓", "select"),
         ("⏎/←→", "toggle"),
         ("Esc", "done"),
+    ])));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_open_with_modal(frame: &mut Frame, app: &App) {
+    let Some(session_idx) = app.selected_session_idx() else {
+        return;
+    };
+    let s = &app.sessions[session_idx];
+    let row_count = app.open_with_tools.len().max(1);
+    let width = frame.area().width.saturating_sub(4).clamp(34, 44);
+    let height = (row_count + 4) as u16;
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![Span::styled(
+        " Open with ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let mut lines = Vec::with_capacity(row_count + 2);
+    for (idx, &tool) in app.open_with_tools.iter().enumerate() {
+        let is_sel = idx == app.open_with_selected;
+        let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+        let marker = if is_sel {
+            Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+        } else {
+            Span::raw(" ")
+        };
+        let fill_style = apply_bg(Style::default(), bg);
+        let dot_style = apply_bg(Style::default().fg(tool_color(tool)), bg);
+        let name_style = apply_bg(
+            if is_sel {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_MUTED)
+            },
+            bg,
+        );
+
+        let is_orig = tool == s.tool;
+        let action_label = if is_orig {
+            if s.is_imported() && tool != Tool::Omp {
+                "handoff"
+            } else {
+                "resume"
+            }
+        } else {
+            "handoff"
+        };
+        let action_style = if is_sel {
+            if is_orig {
+                Style::default()
+                    .fg(COL_ASSISTANT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_ACCENT)
+            }
+        } else {
+            Style::default().fg(COL_DIM)
+        };
+
+        let tool_name = tool.to_string();
+        let left_w = 4 + display_width(&tool_name);
+        let action_text = format!(" {action_label} ");
+        let action_w = display_width(&action_text);
+        let gap = inner_w.saturating_sub(left_w + action_w);
+
+        let mut spans = vec![
+            marker,
+            Span::styled(" ", fill_style),
+            Span::styled("● ", dot_style),
+            Span::styled(tool_name, name_style),
+        ];
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), fill_style));
+        }
+        spans.push(Span::styled(action_text, apply_bg(action_style, bg)));
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    )));
+    lines.push(Line::from(hint_spans(&[
+        ("↑↓", "select"),
+        ("⏎", "open"),
+        ("Esc", "cancel"),
     ])));
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -3762,6 +3933,119 @@ mod tests {
         assert!(buffer_text(terminal.backend().buffer()).contains("^E export"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_with_modal_triggers_selection_and_renders_cleanly() {
+        let mut app = sample_app("Cross harness", "open_with");
+        // Override available tools deterministically (exclude Agy to verify unavailable tools are omitted).
+        app.available_tools = vec![Tool::Claude, Tool::Codex, Tool::Omp];
+
+        // Trigger via Shift+Enter
+        assert!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)).is_none()
+        );
+        assert_eq!(app.focus, Focus::OpenWithModal);
+        assert_eq!(app.open_with_tools, vec![Tool::Claude, Tool::Codex, Tool::Omp]);
+        assert_eq!(app.open_with_selected, 0);
+
+        // Global shortcuts like Tab must not trigger while modal is open
+        assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).is_none());
+        assert_eq!(app.filters.tool, None);
+        assert_eq!(app.focus, Focus::OpenWithModal);
+
+        // Render modal via TestBackend
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("Open with"));
+        assert!(text.contains("claude"));
+        assert!(text.contains("resume"));
+        assert!(text.contains("codex"));
+        assert!(text.contains("omp"));
+        assert!(text.contains("handoff"));
+        assert!(!text.contains("● agy"));
+        assert!(text.contains("↑↓ select  ⏎ open  Esc cancel"));
+
+        // Pressing Enter on default selection (index 0 == original tool) returns Resume, NOT Handoff
+        match handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            Some(Some(LaunchAction::Resume(s))) => {
+                assert_eq!(s.id, "1");
+                assert_eq!(s.tool, Tool::Claude);
+            }
+            other => panic!("expected Resume, got {other:?}"),
+        }
+
+        // Esc closes modal cleanly
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
+        // Sessions footer shows ^X open with
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("^X open with"));
+
+        // Trigger via Ctrl+X, navigate down, and press Enter for Handoff
+        assert!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+                .is_none()
+        );
+        assert_eq!(app.focus, Focus::OpenWithModal);
+        assert_eq!(app.open_with_selected, 0);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.open_with_selected, 1);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(app.open_with_selected, 2);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.open_with_selected, 1);
+
+        match handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            Some(Some(LaunchAction::Handoff { session, target })) => {
+                assert_eq!(session.id, "1");
+                assert_eq!(session.tool, Tool::Claude);
+                assert_eq!(target, Tool::Codex);
+            }
+            other => panic!("expected Handoff to Codex, got {other:?}"),
+        }
+
+        // Ctrl+X and q close back to Sessions
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::Sessions);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::OpenWithModal);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
+        // Original tool still appears first even if not in available_tools; imported non-omp shows handoff
+        let imported_agy = Session::new(
+            "agy-9".to_string(),
+            Tool::Agy,
+            "Imported Agy".to_string(),
+            None,
+            None,
+            PathBuf::from("/tmp/agy.jsonl"),
+            Vec::new(),
+        )
+        .with_imported_transcript(Some(PathBuf::from("/tmp/transcript.md")));
+        app.sessions = vec![imported_agy];
+        app.available_tools = vec![Tool::Claude];
+        app.refresh_hits();
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert_eq!(app.open_with_tools, vec![Tool::Agy, Tool::Claude]);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let imp_text = buffer_text(terminal.backend().buffer());
+        assert!(imp_text.contains("● agy"));
+        assert!(imp_text.contains("● claude"));
+        assert!(imp_text.contains("handoff"));
+        // Imported agy should not display "resume" inside the modal rows
+        let modal_lines: Vec<&str> = imp_text
+            .lines()
+            .filter(|l| l.contains("● agy"))
+            .collect();
+        assert_eq!(modal_lines.len(), 1);
+        assert!(modal_lines[0].contains("handoff"));
+        assert!(!modal_lines[0].contains("resume"));
     }
 
     fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {

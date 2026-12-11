@@ -132,6 +132,37 @@ pub fn imported_dir_from_meta(meta_path: &Path, home: &Path) -> PathBuf {
         .unwrap_or_else(|| default_imported_dir(home))
 }
 
+/// Base local data directory for `thrdr` derived from `meta_path` (matches `<data_local_dir>/thrdr`).
+pub fn data_dir_from_meta(meta_path: &Path, home: &Path) -> PathBuf {
+    meta_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            dirs::data_local_dir()
+                .map(|d| d.join("thrdr"))
+                .unwrap_or_else(|| home.join(".thrdr"))
+        })
+}
+
+/// Write a clean Markdown transcript for cross-harness handoff to
+/// `<base_dir>/handoffs/<source_tool>_<safe_id>.md` via atomic temp + rename.
+/// Creates parent directories automatically and NEVER writes into agent harness directories.
+pub fn write_handoff_transcript(session: &Session, base_dir: &Path) -> io::Result<PathBuf> {
+    let filename = format!("{}_{}.md", session.tool, safe_id(&session.id));
+    let dest = base_dir.join("handoffs").join(filename);
+    let md = if session.messages.is_empty()
+        && let Some(md_path) = &session.imported_transcript
+        && let Ok(existing) = fs::read_to_string(md_path)
+    {
+        existing
+    } else {
+        render_transcript_markdown(session)
+    };
+    write_atomic(&dest, md.as_bytes())?;
+    Ok(dest)
+}
+
 /// Default imported sessions root matching `MetaStore::default_path().parent()`.
 /// When `home` differs from the process user's home (e.g. isolated tests), stays strictly under `home`.
 pub fn default_imported_dir(home: &Path) -> PathBuf {
@@ -1610,5 +1641,56 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn write_handoff_transcript_writes_markdown_atomically_under_handoffs_dir() {
+        let base = TempDir::new("handoff-md");
+        let ts = DateTime::parse_from_rfc3339("2026-11-15T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut session = Session::new(
+            "abc/..123:def".to_string(),
+            Tool::Claude,
+            "Fix token refresh".to_string(),
+            Some("/home/alice/proj".to_string()),
+            Some(ts),
+            base.path().join("raw.jsonl"),
+            vec![
+                PreviewMessage {
+                    is_user: true,
+                    text: "Why is refresh failing?".to_string(),
+                },
+                PreviewMessage {
+                    is_user: false,
+                    text: "The expiry check was inverted.".to_string(),
+                },
+            ],
+        );
+        session.set_tags(vec!["auth".to_string()]);
+
+        let out_path = write_handoff_transcript(&session, base.path()).unwrap();
+        let expected_path = base.path().join("handoffs").join("claude_abc___123_def.md");
+        assert_eq!(out_path, expected_path);
+        assert!(out_path.is_file());
+
+        let contents = fs::read_to_string(&out_path).unwrap();
+        assert_eq!(contents, render_transcript_markdown(&session));
+        assert!(contents.contains("# Fix token refresh"));
+        assert!(contents.contains("## User"));
+        assert!(contents.contains("Why is refresh failing?"));
+        assert!(contents.contains("## Assistant"));
+        assert!(contents.contains("The expiry check was inverted."));
+
+        // No stray temp files or harness dirs created.
+        let entries: Vec<_> = fs::read_dir(base.path().join("handoffs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(!base.path().join(".gemini").exists());
+        assert!(!base.path().join(".claude").exists());
+        assert!(!base.path().join(".codex").exists());
+        assert!(!base.path().join(".omp").exists());
     }
 }
