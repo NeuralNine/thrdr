@@ -12,11 +12,12 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState,
 };
 use ratatui::{Frame, Terminal};
 
+use crate::meta::{MetaStore, TagColor, normalize_tag};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume;
 use crate::search::{self, Filters, MatchLoc, SearchHit};
@@ -43,6 +44,14 @@ enum Focus {
     Sessions,
     Folders,
     PreviewSearch,
+    RenameModal,
+    TagModal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TagModalItem {
+    Create(String),
+    Existing(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +332,8 @@ fn wrap_text(line: &str, width: usize) -> Vec<String> {
 struct App {
     sessions: Vec<Session>,
     home: PathBuf,
+    meta: MetaStore,
+    meta_path: PathBuf,
     query: String,
     filters: Filters,
     hits: Vec<SearchHit>,
@@ -338,19 +349,36 @@ struct App {
     preview_query: String,
     preview_matches: Vec<usize>,
     preview_match_idx: usize,
+    rename_input: String,
+    tag_input: String,
+    tag_selected: usize,
+    tag_scroll: usize,
+    new_tag_color: TagColor,
 }
 
 impl App {
-    fn new(sessions: Vec<Session>, home: PathBuf, initial_query: String, tool: Option<Tool>) -> Self {
+    fn new(
+        sessions: Vec<Session>,
+        home: PathBuf,
+        initial_query: String,
+        tool: Option<Tool>,
+        initial_tag: Option<String>,
+        meta: MetaStore,
+        meta_path: PathBuf,
+    ) -> Self {
         let folders = build_folder_list(&sessions);
         let filters = Filters {
             tool,
+            tag: initial_tag,
             ..Filters::default()
         };
+        let new_tag_color = TagColor::ALL[meta.tags.len() % TagColor::ALL.len()];
 
         let mut app = Self {
             sessions,
             home,
+            meta,
+            meta_path,
             query: initial_query,
             filters,
             hits: Vec::new(),
@@ -366,6 +394,11 @@ impl App {
             preview_query: String::new(),
             preview_matches: Vec::new(),
             preview_match_idx: 0,
+            rename_input: String::new(),
+            tag_input: String::new(),
+            tag_selected: 0,
+            tag_scroll: 0,
+            new_tag_color,
         };
         app.refresh_hits();
         app
@@ -393,6 +426,10 @@ impl App {
             .collect()
     }
 
+    fn save_meta(&self) {
+        let _ = self.meta.save(&self.meta_path);
+    }
+
     fn refresh_hits(&mut self) {
         self.hits = search::search(&self.sessions, &self.query, &self.filters);
         self.selected = 0;
@@ -401,6 +438,91 @@ impl App {
         self.preview_matches.clear();
         self.preview_match_idx = 0;
         self.needs_scroll_to_match = true;
+    }
+
+    fn refresh_hits_keep_selected(&mut self, keep_session_idx: usize) {
+        self.hits = search::search(&self.sessions, &self.query, &self.filters);
+        if let Some(pos) = self.hits.iter().position(|h| h.index == keep_session_idx) {
+            self.selected = pos;
+        } else {
+            self.selected = self.selected.min(self.hits.len().saturating_sub(1));
+            self.preview_query.clear();
+            self.preview_matches.clear();
+            self.preview_match_idx = 0;
+            self.needs_scroll_to_match = true;
+        }
+        self.list_scroll = self.list_scroll.min(self.selected);
+    }
+
+    fn cycle_tag_filter(&mut self) {
+        let names = self.meta.all_tag_names();
+        if names.is_empty() {
+            if self.filters.tag.take().is_some() {
+                self.refresh_hits();
+            }
+            return;
+        }
+        self.filters.tag = match &self.filters.tag {
+            None => Some(names[0].clone()),
+            Some(cur) => match names.iter().position(|n| n == cur) {
+                Some(idx) if idx + 1 < names.len() => Some(names[idx + 1].clone()),
+                _ => None,
+            },
+        };
+        self.refresh_hits();
+    }
+
+    fn open_rename_modal(&mut self) {
+        if let Some(idx) = self.selected_session_idx() {
+            self.rename_input = self.sessions[idx].title.clone();
+            self.focus = Focus::RenameModal;
+        }
+    }
+
+    fn open_tag_modal(&mut self) {
+        if self.selected_session_idx().is_some() {
+            self.tag_input.clear();
+            self.tag_selected = 0;
+            self.tag_scroll = 0;
+            self.new_tag_color = TagColor::ALL[self.meta.tags.len() % TagColor::ALL.len()];
+            self.focus = Focus::TagModal;
+        }
+    }
+
+    fn tag_modal_items(&self) -> Vec<TagModalItem> {
+        let filter = self.tag_input.trim().trim_start_matches('#').to_lowercase();
+        let mut items = Vec::new();
+        if let Some(norm) = normalize_tag(&self.tag_input)
+            && !self.meta.tags.contains_key(&norm)
+        {
+            items.push(TagModalItem::Create(norm));
+        }
+        for name in self.meta.all_tag_names() {
+            if filter.is_empty() || name.contains(&filter) {
+                items.push(TagModalItem::Existing(name));
+            }
+        }
+        items
+    }
+
+    fn clamp_tag_selection(&mut self) {
+        let len = self.tag_modal_items().len();
+        if len == 0 {
+            self.tag_selected = 0;
+            self.tag_scroll = 0;
+        } else {
+            self.tag_selected = self.tag_selected.min(len - 1);
+            self.tag_scroll = self.tag_scroll.min(self.tag_selected);
+        }
+    }
+
+    fn move_tag_selection(&mut self, delta: isize) {
+        let len = self.tag_modal_items().len();
+        if len == 0 {
+            return;
+        }
+        let max = (len - 1) as isize;
+        self.tag_selected = (self.tag_selected as isize + delta).clamp(0, max) as usize;
     }
 
     fn refresh_preview_matches(&mut self) {
@@ -539,6 +661,9 @@ pub fn run(
     home: PathBuf,
     initial_query: String,
     tool: Option<Tool>,
+    initial_tag: Option<String>,
+    meta: MetaStore,
+    meta_path: PathBuf,
 ) -> io::Result<Option<Session>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -546,7 +671,15 @@ pub fn run(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(sessions, home, initial_query, tool);
+    let mut app = App::new(
+        sessions,
+        home,
+        initial_query,
+        tool,
+        initial_tag,
+        meta,
+        meta_path,
+    );
     let result = event_loop(&mut terminal, &mut app);
 
     let _ = disable_raw_mode();
@@ -586,6 +719,19 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
         return Some(None);
     }
 
+    // Modals capture all keys so global shortcuts never trigger behind them.
+    match app.focus {
+        Focus::RenameModal => {
+            handle_rename_key(app, key, ctrl, alt);
+            return None;
+        }
+        Focus::TagModal => {
+            handle_tag_key(app, key, ctrl, alt);
+            return None;
+        }
+        _ => {}
+    }
+
     // In Unix terminals, Ctrl+/ sends ASCII 0x1F, which crossterm decodes as Ctrl+'7'
     // (modern protocols send Ctrl+'/', Windows/others send Ctrl+'_').
     if ctrl && matches!(key.code, KeyCode::Char('/' | '_' | '7')) {
@@ -601,6 +747,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
         KeyCode::Tab => {
             app.filters.tool = Tool::next_filter(app.filters.tool);
             app.refresh_hits();
+            return None;
+        }
+        KeyCode::BackTab => {
+            app.cycle_tag_filter();
             return None;
         }
         KeyCode::Char('t') if ctrl => {
@@ -638,6 +788,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     }
 
     match app.focus {
+        Focus::RenameModal | Focus::TagModal => {}
         Focus::PreviewSearch => match key.code {
             KeyCode::Esc => {
                 app.preview_query.clear();
@@ -678,6 +829,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             KeyCode::Down => app.move_session(1),
             KeyCode::Char('p' | 'k') if ctrl => app.move_session(-1),
             KeyCode::Char('n' | 'j') if ctrl => app.move_session(1),
+            KeyCode::Char('r') if ctrl => app.open_rename_modal(),
+            KeyCode::Char('g') if ctrl => app.open_tag_modal(),
             KeyCode::Char('w') if ctrl => {
                 app.query.clear();
                 app.refresh_hits();
@@ -715,6 +868,139 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     None
 }
 
+fn handle_rename_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Sessions,
+        KeyCode::Enter => {
+            if let Some(idx) = app.selected_session_idx() {
+                let input = app.rename_input.clone();
+                app.meta.set_alias(&mut app.sessions[idx], Some(input));
+                app.save_meta();
+                app.refresh_hits_keep_selected(idx);
+            }
+            app.focus = Focus::Sessions;
+        }
+        KeyCode::Char('w' | 'u') if ctrl => app.rename_input.clear(),
+        KeyCode::Backspace => {
+            app.rename_input.pop();
+        }
+        KeyCode::Char(c) if !ctrl && !alt => app.rename_input.push(c),
+        _ => {}
+    }
+}
+
+fn handle_tag_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => {
+            if !app.tag_input.is_empty() {
+                app.tag_input.clear();
+                app.tag_selected = 0;
+                app.tag_scroll = 0;
+            } else {
+                app.focus = Focus::Sessions;
+            }
+        }
+        KeyCode::Up => app.move_tag_selection(-1),
+        KeyCode::Down => app.move_tag_selection(1),
+        KeyCode::Char('k' | 'p') if ctrl => app.move_tag_selection(-1),
+        KeyCode::Char('j' | 'n') if ctrl => app.move_tag_selection(1),
+        KeyCode::Left => step_selected_tag_color(app, -1),
+        KeyCode::Right => step_selected_tag_color(app, 1),
+        KeyCode::Char('h') if ctrl => step_selected_tag_color(app, -1),
+        KeyCode::Char('l') if ctrl => step_selected_tag_color(app, 1),
+        KeyCode::Delete => delete_selected_tag(app),
+        KeyCode::Char('d') if ctrl => delete_selected_tag(app),
+        KeyCode::Enter => apply_selected_tag_item(app),
+        KeyCode::Char(' ') if !ctrl && !alt && app.tag_input.is_empty() => {
+            apply_selected_tag_item(app);
+        }
+        KeyCode::Char('w' | 'u') if ctrl => {
+            app.tag_input.clear();
+            app.tag_selected = 0;
+            app.tag_scroll = 0;
+        }
+        KeyCode::Backspace => {
+            if app.tag_input.pop().is_some() {
+                app.tag_selected = 0;
+                app.tag_scroll = 0;
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            app.tag_input.push(c);
+            app.tag_selected = 0;
+            app.tag_scroll = 0;
+        }
+        _ => {}
+    }
+}
+
+fn step_selected_tag_color(app: &mut App, delta: isize) {
+    let items = app.tag_modal_items();
+    let Some(item) = items.get(app.tag_selected) else {
+        return;
+    };
+    match item {
+        TagModalItem::Create(_) => {
+            app.new_tag_color = app.new_tag_color.step(delta);
+        }
+        TagModalItem::Existing(name) => {
+            app.meta.step_tag_color(name, delta);
+            app.save_meta();
+        }
+    }
+}
+
+fn delete_selected_tag(app: &mut App) {
+    let items = app.tag_modal_items();
+    let Some(TagModalItem::Existing(name)) = items.get(app.tag_selected) else {
+        return;
+    };
+    let name = name.clone();
+    let keep_idx = app.selected_session_idx();
+    app.meta.delete_tag(&mut app.sessions, &name);
+    if app.filters.tag.as_deref() == Some(name.as_str()) {
+        app.filters.tag = None;
+    }
+    app.save_meta();
+    app.clamp_tag_selection();
+    if let Some(idx) = keep_idx {
+        app.refresh_hits_keep_selected(idx);
+    }
+}
+
+fn apply_selected_tag_item(app: &mut App) {
+    let items = app.tag_modal_items();
+    let Some(item) = items.get(app.tag_selected).cloned() else {
+        return;
+    };
+    let Some(idx) = app.selected_session_idx() else {
+        return;
+    };
+    match item {
+        TagModalItem::Create(name) => {
+            let color = app.new_tag_color;
+            app.meta
+                .create_and_assign_tag(&mut app.sessions[idx], &name, color);
+            app.save_meta();
+            app.tag_input.clear();
+            app.new_tag_color = color.step(1);
+            let all = app.meta.all_tag_names();
+            app.tag_selected = all.iter().position(|t| t == &name).unwrap_or(0);
+            app.refresh_hits_keep_selected(idx);
+        }
+        TagModalItem::Existing(name) => {
+            app.meta.toggle_tag(&mut app.sessions[idx], &name);
+            app.save_meta();
+            if !app.tag_input.is_empty() {
+                app.tag_input.clear();
+                let all = app.meta.all_tag_names();
+                app.tag_selected = all.iter().position(|t| t == &name).unwrap_or(0);
+            }
+            app.refresh_hits_keep_selected(idx);
+        }
+    }
+}
+
 fn render(frame: &mut Frame, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
@@ -749,6 +1035,12 @@ fn render(frame: &mut Frame, app: &mut App) {
     }
 
     render_footer(frame, app, outer[2]);
+
+    match app.focus {
+        Focus::RenameModal => render_rename_modal(frame, app),
+        Focus::TagModal => render_tag_modal(frame, app),
+        _ => {}
+    }
 }
 
 fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
@@ -818,10 +1110,30 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
         None => Span::styled(" dir:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG)),
     };
 
-    let chips_len = tool_chip.content.chars().count()
-        + time_chip.content.chars().count()
-        + dir_chip.content.chars().count()
-        + 2;
+    let tag_chip = match &app.filters.tag {
+        Some(t) => Some(Span::styled(
+            format!(" #{t} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(app.meta.tag_color(t).to_ratatui())
+                .add_modifier(Modifier::BOLD),
+        )),
+        None if !app.meta.tags.is_empty() => Some(Span::styled(
+            " tag:all ",
+            Style::default().fg(COL_DIM).bg(COL_BAR_BG),
+        )),
+        None => None,
+    };
+
+    let mut chips = vec![tool_chip, time_chip, dir_chip];
+    if let Some(chip) = tag_chip {
+        chips.push(chip);
+    }
+    let chips_len: usize = chips
+        .iter()
+        .map(|c| display_width(&c.content))
+        .sum::<usize>()
+        + chips.len().saturating_sub(1);
 
     let mut left_spans = vec![Span::styled(
         "❯ ",
@@ -832,15 +1144,13 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     let mut left_len = 2;
 
     if app.query.is_empty() && focused {
+        let placeholder = "search titles, tags, chats…";
         left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        left_spans.push(Span::styled(
-            "search titles, folders, chats…",
-            Style::default().fg(COL_DIM),
-        ));
-        left_len += 31;
+        left_spans.push(Span::styled(placeholder, Style::default().fg(COL_DIM)));
+        left_len += 1 + display_width(placeholder);
     } else {
         left_spans.push(Span::raw(&app.query));
-        left_len += app.query.chars().count();
+        left_len += display_width(&app.query);
         if focused {
             left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
             left_len += 1;
@@ -851,11 +1161,12 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     let gap = inner_w.saturating_sub(left_len + chips_len);
     if gap >= 2 {
         left_spans.push(Span::raw(" ".repeat(gap)));
-        left_spans.push(tool_chip);
-        left_spans.push(Span::raw(" "));
-        left_spans.push(time_chip);
-        left_spans.push(Span::raw(" "));
-        left_spans.push(dir_chip);
+        for (i, chip) in chips.into_iter().enumerate() {
+            if i > 0 {
+                left_spans.push(Span::raw(" "));
+            }
+            left_spans.push(chip);
+        }
     }
 
     frame.render_widget(Paragraph::new(Line::from(left_spans)), inner);
@@ -986,10 +1297,76 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
             line2.extend(highlight_spans(&trimmed_snip, &phrase, &terms, dim, false));
             w
         } else {
-            let compact = truncate_width(&s.compact_cwd(Some(&app.home)), sub_budget);
-            let w = display_width(&compact);
-            line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
-            w
+            let cwd_raw = s.compact_cwd(Some(&app.home));
+            if s.tags.is_empty() || sub_budget < 14 {
+                let compact = truncate_width(&cwd_raw, sub_budget);
+                let w = display_width(&compact);
+                line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
+                w
+            } else {
+                let desired_tags_w: usize = s
+                    .tags
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| usize::from(i > 0) + 1 + display_width(t))
+                    .sum();
+                let cwd_raw_w = display_width(&cwd_raw);
+                let cwd_cap = if cwd_raw_w + 2 + desired_tags_w <= sub_budget {
+                    cwd_raw_w
+                } else {
+                    sub_budget
+                        .saturating_sub(desired_tags_w + 2)
+                        .max(10.min(cwd_raw_w))
+                };
+                let compact = truncate_width(&cwd_raw, cwd_cap);
+                let mut used = display_width(&compact);
+                line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
+
+                let mut rem = sub_budget.saturating_sub(used);
+                if rem >= 4 {
+                    line2.push(Span::styled("  ", dim));
+                    used += 2;
+                    rem -= 2;
+                    let mut shown = 0usize;
+                    for (i, tag) in s.tags.iter().enumerate() {
+                        let label = format!("#{tag}");
+                        let sep_w = usize::from(shown > 0);
+                        let label_w = display_width(&label);
+                        let left_after = s.tags.len() - i - 1;
+                        let reserve = if left_after > 0 { 4 } else { 0 };
+                        if sep_w + label_w + reserve <= rem {
+                            if shown > 0 {
+                                line2.push(Span::styled(" ", dim));
+                                used += 1;
+                                rem -= 1;
+                            }
+                            let tag_style = apply_bg(
+                                Style::default().fg(app.meta.tag_color(tag).to_ratatui()),
+                                bg,
+                            );
+                            line2.extend(highlight_spans(&label, &phrase, &terms, tag_style, false));
+                            used += label_w;
+                            rem -= label_w;
+                            shown += 1;
+                        } else {
+                            let hidden = s.tags.len() - i;
+                            let more = format!("+{hidden}");
+                            let more_w = display_width(&more);
+                            let more_sep = usize::from(shown > 0);
+                            if more_sep + more_w <= rem {
+                                if shown > 0 {
+                                    line2.push(Span::styled(" ", dim));
+                                    used += 1;
+                                }
+                                line2.push(Span::styled(more, dim));
+                                used += more_w;
+                            }
+                            break;
+                        }
+                    }
+                }
+                used
+            }
         };
 
         if is_sel {
@@ -1051,11 +1428,14 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         .fg(Color::White)
         .add_modifier(Modifier::BOLD);
 
+    let has_tags = !app.sessions[idx].tags.is_empty();
+    let header_height = if has_tags { 5 } else { 4 };
+
     let (header_area, search_bar_area, body_area) = if show_in_session_bar {
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4),
+                Constraint::Length(header_height),
                 Constraint::Length(1),
                 Constraint::Min(1),
             ])
@@ -1064,7 +1444,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         let sections = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(4), Constraint::Min(1)])
+            .constraints([Constraint::Length(header_height), Constraint::Min(1)])
             .split(inner);
         (sections[0], None, sections[1])
     };
@@ -1112,12 +1492,50 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         Span::styled(cmd_preview, Style::default().fg(tool_color(s.tool))),
     ];
 
-    let header = Paragraph::new(vec![
+    let mut header_lines = vec![
         Line::from(header_line1),
         Line::from(header_line2),
         Line::from(header_line3),
-        Line::from(Span::styled("─".repeat(inner_w), Style::default().fg(COL_BORDER))),
-    ]);
+    ];
+
+    if has_tags {
+        let mut tag_line = vec![Span::styled("tag ", dim)];
+        let mut used = 4usize;
+        for (i, tag) in s.tags.iter().enumerate() {
+            let pill = format!(" {tag} ");
+            let pill_w = display_width(&pill);
+            let sep_w = usize::from(i > 0);
+            let remaining = s.tags.len() - i - 1;
+            let reserve = if remaining > 0 { 4 } else { 0 };
+            if used + sep_w + pill_w + reserve <= inner_w {
+                if i > 0 {
+                    tag_line.push(Span::raw(" "));
+                    used += 1;
+                }
+                tag_line.push(Span::styled(
+                    pill,
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(app.meta.tag_color(tag).to_ratatui())
+                        .add_modifier(Modifier::BOLD),
+                ));
+                used += pill_w;
+            } else {
+                let more = format!(" +{}", s.tags.len() - i);
+                if used + display_width(&more) <= inner_w {
+                    tag_line.push(Span::styled(more, dim));
+                }
+                break;
+            }
+        }
+        header_lines.push(Line::from(tag_line));
+    }
+
+    header_lines.push(Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    )));
+    let header = Paragraph::new(header_lines);
     frame.render_widget(header, header_area);
 
     let wrap_width = if use_preview_query {
@@ -1312,11 +1730,14 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("↑↓/^jk", "move"),
             ("⏎", "resume"),
             ("Tab", "tool"),
+            ("⇧Tab", "tag"),
             ("^T", "time"),
             ("^F", "dirs"),
+            ("^R", "rename"),
+            ("^G", "tags"),
             ("^/", "find"),
             ("Alt+jk", "scroll"),
-            ("Esc", "clear/quit"),
+            ("Esc", "quit"),
         ],
         Focus::Folders => &[
             ("↑↓/jk", "move"),
@@ -1330,20 +1751,359 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("Alt+jk", "scroll"),
             ("Esc", "back"),
         ],
+        Focus::RenameModal => &[
+            ("⏎", "save"),
+            ("^W", "reset"),
+            ("Esc", "cancel"),
+        ],
+        Focus::TagModal => &[
+            ("↑↓", "select"),
+            ("⏎/Space", "toggle"),
+            ("←→", "color"),
+            ("^D", "delete"),
+            ("Esc", "done"),
+        ],
     };
 
     let mut spans = vec![Span::raw(" ")];
+    spans.extend(hint_spans(pairs));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_rename_modal(frame: &mut Frame, app: &App) {
+    let Some(idx) = app.selected_session_idx() else {
+        return;
+    };
+    let s = &app.sessions[idx];
+    let width = frame.area().width.saturating_sub(4).clamp(32, 64);
+    let popup = centered_rect(width, 6, frame.area());
+
+    let title = Line::from(vec![
+        Span::styled(
+            " Rename ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("· thrdr only ", Style::default().fg(COL_DIM)),
+    ]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let input_budget = inner_w.saturating_sub(3); // "❯ " + "▏"
+    let mut input_line = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.rename_input.is_empty() {
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        input_line.push(Span::styled(
+            truncate_width("reset to original title", input_budget),
+            Style::default().fg(COL_DIM),
+        ));
+    } else {
+        let visible = tail_width(&app.rename_input, input_budget);
+        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+    }
+
+    let orig_line = if s.is_renamed() || app.rename_input != s.original_title {
+        let orig = truncate_width(&s.original_title, inner_w.saturating_sub(6));
+        Line::from(vec![
+            Span::styled("orig  ", Style::default().fg(COL_DIM)),
+            Span::styled(orig, Style::default().fg(COL_DIM)),
+        ])
+    } else {
+        Line::raw("")
+    };
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
+    let hints = Line::from(hint_spans(&[
+        ("⏎", "save"),
+        ("^W", "reset"),
+        ("Esc", "cancel"),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(input_line), orig_line, divider, hints]),
+        inner,
+    );
+}
+
+fn render_tag_modal(frame: &mut Frame, app: &mut App) {
+    let Some(idx) = app.selected_session_idx() else {
+        return;
+    };
+    let items = app.tag_modal_items();
+    let max_list_rows = frame.area().height.saturating_sub(10).clamp(1, 8) as usize;
+    let visible_rows = items.len().clamp(1, max_list_rows);
+    let height = (visible_rows + 6) as u16;
+    let width = frame.area().width.saturating_sub(4).clamp(36, 58);
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![Span::styled(
+        " Tags ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let input_budget = inner_w.saturating_sub(3);
+    let mut input_line = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.tag_input.is_empty() {
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        input_line.push(Span::styled(
+            truncate_width("add or filter tags…", input_budget),
+            Style::default().fg(COL_DIM),
+        ));
+    } else {
+        let visible = tail_width(&app.tag_input, input_budget);
+        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+    }
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
+
+    let mut lines = Vec::with_capacity(visible_rows + 4);
+    lines.push(Line::from(input_line));
+    lines.push(divider.clone());
+
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Type a tag name and press ⏎",
+            Style::default().fg(COL_DIM),
+        )));
+    } else {
+        app.tag_selected = app.tag_selected.min(items.len() - 1);
+        if app.tag_selected < app.tag_scroll {
+            app.tag_scroll = app.tag_selected;
+        } else if app.tag_selected >= app.tag_scroll + visible_rows {
+            app.tag_scroll = app.tag_selected + 1 - visible_rows;
+        }
+
+        let start = app.tag_scroll;
+        let end = (start + visible_rows).min(items.len());
+        let session_tags = &app.sessions[idx].tags;
+
+        for (offset, item) in items[start..end].iter().enumerate() {
+            let row_idx = start + offset;
+            let is_sel = row_idx == app.tag_selected;
+            let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+            let bg_fill = apply_bg(Style::default(), bg);
+            let marker = if is_sel {
+                Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+            } else {
+                Span::raw(" ")
+            };
+
+            let active_color = match item {
+                TagModalItem::Create(_) => app.new_tag_color,
+                TagModalItem::Existing(name) => app.meta.tag_color(name),
+            };
+            let swatch = if is_sel {
+                color_swatch_spans(active_color, bg)
+            } else {
+                Vec::new()
+            };
+            let swatch_w: usize = swatch.iter().map(|sp| display_width(&sp.content)).sum();
+            let name_budget = inner_w.saturating_sub(4 + swatch_w + usize::from(swatch_w > 0) * 2);
+
+            let mut row_spans = vec![marker];
+            let left_w = match item {
+                TagModalItem::Create(name) => {
+                    let pill = format!(" {} ", truncate_width(name, name_budget.saturating_sub(2)));
+                    let w = 3 + display_width(&pill);
+                    row_spans.push(Span::styled(
+                        " + ",
+                        apply_bg(
+                            Style::default()
+                                .fg(COL_ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                            bg,
+                        ),
+                    ));
+                    row_spans.push(Span::styled(
+                        pill,
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(active_color.to_ratatui())
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    w
+                }
+                TagModalItem::Existing(name) => {
+                    let assigned = session_tags.iter().any(|t| t == name);
+                    if assigned {
+                        let pill =
+                            format!(" {} ", truncate_width(name, name_budget.saturating_sub(2)));
+                        let w = 3 + display_width(&pill);
+                        row_spans.push(Span::styled(
+                            " ✓ ",
+                            apply_bg(
+                                Style::default()
+                                    .fg(COL_ASSISTANT)
+                                    .add_modifier(Modifier::BOLD),
+                                bg,
+                            ),
+                        ));
+                        row_spans.push(Span::styled(
+                            pill,
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(active_color.to_ratatui())
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        w
+                    } else {
+                        let label =
+                            format!("#{}", truncate_width(name, name_budget.saturating_sub(1)));
+                        let w = 3 + display_width(&label);
+                        row_spans.push(Span::styled(
+                            " · ",
+                            apply_bg(Style::default().fg(COL_DIM), bg),
+                        ));
+                        row_spans.push(Span::styled(
+                            label,
+                            apply_bg(Style::default().fg(active_color.to_ratatui()), bg),
+                        ));
+                        w
+                    }
+                }
+            };
+
+            let pad = inner_w.saturating_sub(1 + left_w + swatch_w);
+            if pad > 0 {
+                row_spans.push(Span::styled(" ".repeat(pad), bg_fill));
+            }
+            row_spans.extend(swatch);
+            lines.push(Line::from(row_spans));
+        }
+    }
+
+    lines.push(divider);
+    let hint_pairs: &[(&str, &str)] = match items.get(app.tag_selected) {
+        Some(TagModalItem::Create(_)) => &[("⏎", "create"), ("←→", "color"), ("Esc", "clear")],
+        Some(TagModalItem::Existing(_)) => &[
+            ("⏎", "toggle"),
+            ("←→", "color"),
+            ("^D", "delete"),
+            ("Esc", "done"),
+        ],
+        None => &[("⏎", "create"), ("Esc", "close")],
+    };
+    lines.push(Line::from(hint_spans(hint_pairs)));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn color_swatch_spans(active: TagColor, bg: Option<Color>) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(TagColor::ALL.len() * 3);
+    let bracket_style = apply_bg(Style::default().fg(COL_MUTED), bg);
+    let sep_style = apply_bg(Style::default(), bg);
+    for (i, &c) in TagColor::ALL.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" ", sep_style));
+        }
+        if c == active {
+            spans.push(Span::styled("[", bracket_style));
+            spans.push(Span::styled(
+                "●",
+                apply_bg(
+                    Style::default()
+                        .fg(c.to_ratatui())
+                        .add_modifier(Modifier::BOLD),
+                    bg,
+                ),
+            ));
+            spans.push(Span::styled("]", bracket_style));
+        } else {
+            spans.push(Span::styled(
+                "•",
+                apply_bg(Style::default().fg(c.to_ratatui()), bg),
+            ));
+        }
+    }
+    spans
+}
+
+fn hint_spans(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(pairs.len() * 3);
     for (i, (key, desc)) in pairs.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
         spans.push(Span::styled(
-            *key,
+            (*key).to_string(),
             Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(COL_DIM)));
+        spans.push(Span::styled(
+            format!(" {desc}"),
+            Style::default().fg(COL_DIM),
+        ));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    spans
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
+
+fn tail_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_cols {
+        return text.to_string();
+    }
+    let limit = max_cols.saturating_sub(1);
+    let mut kept = Vec::new();
+    let mut cols = 0;
+    let mut buf = [0u8; 4];
+    for ch in text.chars().rev() {
+        let ch_w = display_width(ch.encode_utf8(&mut buf));
+        if cols + ch_w > limit {
+            break;
+        }
+        kept.push(ch);
+        cols += ch_w;
+    }
+    kept.reverse();
+    let mut out = String::with_capacity(kept.len() + 3);
+    out.push('…');
+    out.extend(kept);
+    out
 }
 
 fn tool_color(tool: Tool) -> Color {
@@ -1666,12 +2426,11 @@ mod tests {
         assert!(wrapped.rows[rows[1]].text.contains("another foo"));
     }
 
-    #[test]
-    fn ctrl_slash_unix_encoding_enters_preview_search() {
+    fn sample_app(title: &str, test_id: &str) -> App {
         let s = Session::new(
             "1".to_string(),
             Tool::Claude,
-            "Test".to_string(),
+            title.to_string(),
             None,
             None,
             PathBuf::from("/tmp/s.jsonl"),
@@ -1680,8 +2439,93 @@ mod tests {
                 text: "hello".to_string(),
             }],
         );
-        let mut app = App::new(vec![s], PathBuf::from("/tmp"), String::new(), None);
+        let meta_path = std::env::temp_dir().join(format!(
+            "thrdr-test-meta-{}-{test_id}.json",
+            std::process::id()
+        ));
+        App::new(
+            vec![s],
+            PathBuf::from("/tmp"),
+            String::new(),
+            None,
+            None,
+            MetaStore::default(),
+            meta_path,
+        )
+    }
+
+    #[test]
+    fn ctrl_slash_unix_encoding_enters_preview_search() {
+        let mut app = sample_app("Test", "ctrl_slash");
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL));
         assert_eq!(app.focus, Focus::PreviewSearch);
+    }
+
+    #[test]
+    fn rename_modal_updates_and_resets_session_title() {
+        let mut app = sample_app("Original title", "rename");
+        let _ = std::fs::remove_file(&app.meta_path);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::RenameModal);
+        assert_eq!(app.rename_input, "Original title");
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        for c in "Custom label".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(app.focus, Focus::Sessions);
+        assert_eq!(app.sessions[0].title, "Custom label");
+        assert_eq!(app.sessions[0].original_title, "Original title");
+        assert!(app.sessions[0].is_renamed());
+
+        // Clearing via Ctrl+W + Enter reverts to original title cleanly.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sessions[0].title, "Original title");
+        assert!(!app.sessions[0].is_renamed());
+        let _ = std::fs::remove_file(&app.meta_path);
+    }
+
+    #[test]
+    fn tag_modal_creates_recolors_toggles_and_filters() {
+        let mut app = sample_app("API debug", "tags");
+        let _ = std::fs::remove_file(&app.meta_path);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::TagModal);
+
+        for c in "backend".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let start_color = app.new_tag_color;
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.new_tag_color, start_color.step(1));
+
+        // Create & assign
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sessions[0].tags, vec!["backend"]);
+        assert_eq!(app.meta.tag_color("backend"), start_color.step(1));
+
+        // Recolor existing tag live
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.meta.tag_color("backend"), start_color.step(2));
+
+        // Toggle off, then back on, then close
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.sessions[0].tags.is_empty());
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.sessions[0].tags, vec!["backend"]);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
+        // Shift+Tab cycles tag filter
+        handle_key(&mut app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.filters.tag.as_deref(), Some("backend"));
+        assert_eq!(app.hits.len(), 1);
+        let _ = std::fs::remove_file(&app.meta_path);
     }
 }

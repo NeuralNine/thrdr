@@ -48,17 +48,22 @@ pub struct Filters {
     pub tool: Option<Tool>,
     pub time_range: TimeRange,
     pub cwd: Option<String>,
+    pub tag: Option<String>,
 }
 
 impl Filters {
     pub fn is_active(&self) -> bool {
-        self.tool.is_some() || self.time_range != TimeRange::All || self.cwd.is_some()
+        self.tool.is_some()
+            || self.time_range != TimeRange::All
+            || self.cwd.is_some()
+            || self.tag.is_some()
     }
 
     pub fn clear(&mut self) {
         self.tool = None;
         self.time_range = TimeRange::All;
         self.cwd = None;
+        self.tag = None;
     }
 }
 
@@ -98,6 +103,11 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
         }
         if let Some(target_cwd) = &filters.cwd
             && session.cwd.as_deref() != Some(target_cwd.as_str())
+        {
+            continue;
+        }
+        if let Some(target_tag) = &filters.tag
+            && !session.tags.iter().any(|t| t == target_tag)
         {
             continue;
         }
@@ -144,6 +154,9 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             } else {
                 fuzzy_score(cwd_lc, term)
             };
+            let tag_needle = term.trim_start_matches('#');
+            let in_tags = !tag_needle.is_empty()
+                && session.tags_lc.iter().any(|t| t.contains(tag_needle));
             let in_meta = tool_lc.contains(term.as_str()) || id_lc.contains(term.as_str());
             let in_body = body_lc.contains(term.as_str());
 
@@ -151,6 +164,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
                 || title_fuzzy.is_some()
                 || cwd_exact
                 || cwd_fuzzy.is_some()
+                || in_tags
                 || in_meta
                 || in_body)
             {
@@ -163,6 +177,9 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             } else if let Some(fs) = title_fuzzy {
                 score += 10 + fs.min(15);
             }
+            if in_tags {
+                score += 25;
+            }
             if cwd_exact {
                 score += 12;
             } else if let Some(fs) = cwd_fuzzy {
@@ -173,7 +190,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             }
             if in_body {
                 score += 3;
-                if !title_exact && title_fuzzy.is_none() {
+                if !title_exact && title_fuzzy.is_none() && !in_tags {
                     matched_in_body_only = true;
                 }
             }

@@ -51,8 +51,11 @@ pub struct Session {
     pub id: String,
     pub id_lc: String,
     pub tool: Tool,
+    pub original_title: String,
     pub title: String,
     pub title_lc: String,
+    pub tags: Vec<String>,
+    pub tags_lc: Vec<String>,
     pub cwd: Option<String>,
     pub cwd_lc: String,
     pub updated_at: Option<DateTime<Utc>>,
@@ -88,8 +91,11 @@ impl Session {
             id,
             id_lc,
             tool,
+            original_title: title.clone(),
             title,
             title_lc,
+            tags: Vec::new(),
+            tags_lc: Vec::new(),
             cwd,
             cwd_lc,
             updated_at,
@@ -97,6 +103,25 @@ impl Session {
             messages,
             searchable_lc,
         }
+    }
+
+    /// Stable key used in `thrdr`'s local metadata store.
+    pub fn storage_key(&self) -> String {
+        format!("{}:{}", self.tool, self.id)
+    }
+
+    pub fn is_renamed(&self) -> bool {
+        self.title != self.original_title
+    }
+
+    pub fn set_alias(&mut self, alias: Option<String>) {
+        self.title = alias.unwrap_or_else(|| self.original_title.clone());
+        self.title_lc = self.title.to_lowercase();
+    }
+
+    pub fn set_tags(&mut self, tags: Vec<String>) {
+        self.tags_lc = tags.iter().map(|t| t.to_lowercase()).collect();
+        self.tags = tags;
     }
 
     pub fn display_date(&self) -> String {
