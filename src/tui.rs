@@ -353,6 +353,194 @@ fn wrap_text(line: &str, width: usize) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Default, Clone)]
+struct TextInput {
+    value: String,
+    cursor: usize,
+}
+
+impl TextInput {
+    fn set(&mut self, text: String) {
+        self.cursor = text.chars().count();
+        self.value = text;
+    }
+
+    fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
+    fn as_str(&self) -> &str {
+        &self.value
+    }
+
+    fn char_len(&self) -> usize {
+        self.value.chars().count()
+    }
+
+    fn byte_index(&self, char_idx: usize) -> usize {
+        self.value
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.value.len(), |(b, _)| b)
+    }
+
+    fn insert(&mut self, c: char) {
+        let b = self.byte_index(self.cursor);
+        self.value.insert(b, c);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let end = self.byte_index(self.cursor);
+        let start = self.byte_index(self.cursor - 1);
+        self.value.replace_range(start..end, "");
+        self.cursor -= 1;
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return false;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.value.replace_range(start..end, "");
+        true
+    }
+
+    fn move_left(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    fn move_right(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.char_len());
+    }
+
+    fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.char_len();
+    }
+
+    fn handle_edit_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
+        match key.code {
+            KeyCode::Left => {
+                self.move_left();
+                false
+            }
+            KeyCode::Right => {
+                self.move_right();
+                false
+            }
+            KeyCode::Home => {
+                self.move_home();
+                false
+            }
+            KeyCode::End => {
+                self.move_end();
+                false
+            }
+            KeyCode::Char('a') if ctrl => {
+                self.move_home();
+                false
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.move_end();
+                false
+            }
+            KeyCode::Char('b') if ctrl => {
+                self.move_left();
+                false
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.move_right();
+                false
+            }
+            KeyCode::Char('w' | 'u') if ctrl => {
+                let changed = !self.is_empty();
+                self.clear();
+                changed
+            }
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.insert(c);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn render_spans(&self, max_cols: usize, placeholder: &str) -> Vec<Span<'static>> {
+        let cursor_style = Style::default().fg(Color::Black).bg(COL_ACCENT);
+        if self.is_empty() {
+            return vec![
+                Span::styled(" ", cursor_style),
+                Span::styled(
+                    truncate_width(placeholder, max_cols.saturating_sub(1)),
+                    Style::default().fg(COL_DIM),
+                ),
+            ];
+        }
+
+        let chars: Vec<char> = self.value.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let mut buf = [0u8; 4];
+        let widths: Vec<usize> = chars
+            .iter()
+            .map(|c| display_width(c.encode_utf8(&mut buf)))
+            .collect();
+
+        // Reserve space for the cursor cell (the char under cursor, or trailing space at EOL).
+        let cursor_w = widths.get(cursor).copied().unwrap_or(1);
+        let text_budget = max_cols.max(cursor_w);
+
+        let mut start = 0usize;
+        let mut before_w: usize = widths[..cursor].iter().sum();
+        while start < cursor && before_w + cursor_w > text_budget {
+            before_w = before_w.saturating_sub(widths[start]);
+            start += 1;
+        }
+        let mut end = (cursor + 1).min(chars.len());
+        let mut used = before_w + cursor_w;
+        while end < chars.len() && used + widths[end] <= text_budget {
+            used += widths[end];
+            end += 1;
+        }
+        while start > 0 && used + widths[start - 1] <= text_budget {
+            start -= 1;
+            used += widths[start];
+        }
+
+        let before: String = chars[start..cursor].iter().collect();
+        let mut spans = Vec::with_capacity(3);
+        if !before.is_empty() {
+            spans.push(Span::styled(before, Style::default().fg(Color::White)));
+        }
+        if let Some(&ch) = chars.get(cursor) {
+            spans.push(Span::styled(ch.to_string(), cursor_style));
+            let after: String = chars[cursor + 1..end].iter().collect();
+            if !after.is_empty() {
+                spans.push(Span::styled(after, Style::default().fg(Color::White)));
+            }
+        } else {
+            spans.push(Span::styled(" ", cursor_style));
+        }
+        spans
+    }
+}
+
 struct App {
     sessions: Vec<Session>,
     subagents_loaded: bool,
@@ -378,16 +566,16 @@ struct App {
     preview_query: String,
     preview_matches: Vec<usize>,
     preview_match_idx: usize,
-    rename_input: String,
+    rename_input: TextInput,
     tag_input: String,
     tag_selected: usize,
     tag_scroll: usize,
     new_tag_color: TagColor,
     marked: HashSet<String>,
-    export_input: String,
+    export_input: TextInput,
     export_targets: Vec<usize>,
     export_error: Option<String>,
-    import_input: String,
+    import_input: TextInput,
     import_mode: ImportMode,
     import_error: Option<String>,
     status_msg: Option<(String, bool)>,
@@ -431,16 +619,16 @@ impl App {
             preview_query: String::new(),
             preview_matches: Vec::new(),
             preview_match_idx: 0,
-            rename_input: String::new(),
+            rename_input: TextInput::default(),
             tag_input: String::new(),
             tag_selected: 0,
             tag_scroll: 0,
             new_tag_color,
             marked: HashSet::new(),
-            export_input: String::new(),
+            export_input: TextInput::default(),
             export_targets: Vec::new(),
             export_error: None,
-            import_input: String::new(),
+            import_input: TextInput::default(),
             import_mode: ImportMode::Native,
             import_error: None,
             status_msg: None,
@@ -639,7 +827,7 @@ impl App {
 
     fn open_rename_modal(&mut self) {
         if let Some(idx) = self.selected_session_idx() {
-            self.rename_input = self.sessions[idx].title.clone();
+            self.rename_input.set(self.sessions[idx].title.clone());
             self.focus = Focus::RenameModal;
         }
     }
@@ -664,7 +852,7 @@ impl App {
         self.focus = Focus::Sessions;
     }
 
-    fn toggle_mark_current_and_advance(&mut self) {
+    fn toggle_mark_current(&mut self) {
         let Some(idx) = self.selected_session_idx() else {
             return;
         };
@@ -672,7 +860,6 @@ impl App {
         if !self.marked.remove(&key) {
             self.marked.insert(key);
         }
-        self.move_session(1);
     }
 
     fn toggle_mark_all_filtered(&mut self) {
@@ -707,10 +894,10 @@ impl App {
             return;
         };
         self.export_targets = targets;
-        self.export_input = format!(
+        self.export_input.set(format!(
             "~/thrdr-export-{}.zip",
             Local::now().format("%Y%m%d-%H%M")
-        );
+        ));
         self.export_error = None;
         self.focus = Focus::ExportModal;
     }
@@ -723,7 +910,7 @@ impl App {
     }
 
     fn execute_export(&mut self) {
-        let raw = self.export_input.trim();
+        let raw = self.export_input.as_str().trim();
         if raw.is_empty() {
             self.export_error = Some("Enter a destination .zip path".to_string());
             return;
@@ -765,6 +952,7 @@ impl App {
     fn execute_import(&mut self) {
         let raw = self
             .import_input
+            .as_str()
             .trim()
             .trim_matches(|c| c == '"' || c == '\'');
         if raw.is_empty() {
@@ -1143,7 +1331,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             KeyCode::Char('j') if !alt => app.move_session(1),
             KeyCode::Char('p') if ctrl => app.move_session(-1),
             KeyCode::Char('n') if ctrl => app.move_session(1),
-            KeyCode::Char(' ') if !ctrl && !alt => app.toggle_mark_current_and_advance(),
+            KeyCode::Char(' ') if !ctrl && !alt => app.toggle_mark_current(),
             KeyCode::Char('a') if !ctrl && !alt => app.toggle_mark_all_filtered(),
             KeyCode::Enter => app.open_export_modal(),
             KeyCode::Char('i') if !ctrl && !alt => app.open_import_modal(),
@@ -1255,19 +1443,16 @@ fn handle_rename_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
         KeyCode::Esc => app.focus = Focus::Sessions,
         KeyCode::Enter => {
             if let Some(idx) = app.selected_session_idx() {
-                let input = app.rename_input.clone();
+                let input = app.rename_input.as_str().to_string();
                 app.meta.set_alias(&mut app.sessions[idx], Some(input));
                 app.save_meta();
                 app.refresh_hits_keep_selected(idx);
             }
             app.focus = Focus::Sessions;
         }
-        KeyCode::Char('w' | 'u') if ctrl => app.rename_input.clear(),
-        KeyCode::Backspace => {
-            app.rename_input.pop();
+        _ => {
+            app.rename_input.handle_edit_key(key, ctrl, alt);
         }
-        KeyCode::Char(c) if !ctrl && !alt => app.rename_input.push(c),
-        _ => {}
     }
 }
 
@@ -1278,19 +1463,11 @@ fn handle_export_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
             app.focus = Focus::SelectMode;
         }
         KeyCode::Enter => app.execute_export(),
-        KeyCode::Char('w' | 'u') if ctrl => {
-            app.export_input.clear();
-            app.export_error = None;
+        _ => {
+            if app.export_input.handle_edit_key(key, ctrl, alt) {
+                app.export_error = None;
+            }
         }
-        KeyCode::Backspace => {
-            app.export_input.pop();
-            app.export_error = None;
-        }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            app.export_input.push(c);
-            app.export_error = None;
-        }
-        _ => {}
     }
 }
 
@@ -1312,19 +1489,11 @@ fn handle_import_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
             app.import_error = None;
         }
         KeyCode::Enter => app.execute_import(),
-        KeyCode::Char('w' | 'u') if ctrl => {
-            app.import_input.clear();
-            app.import_error = None;
+        _ => {
+            if app.import_input.handle_edit_key(key, ctrl, alt) {
+                app.import_error = None;
+            }
         }
-        KeyCode::Backspace => {
-            app.import_input.pop();
-            app.import_error = None;
-        }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            app.import_input.push(c);
-            app.import_error = None;
-        }
-        _ => {}
     }
 }
 
@@ -2504,19 +2673,12 @@ fn render_rename_modal(frame: &mut Frame, app: &App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    if app.rename_input.is_empty() {
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        input_line.push(Span::styled(
-            truncate_width("reset to original title", input_budget),
-            Style::default().fg(COL_DIM),
-        ));
-    } else {
-        let visible = tail_width(&app.rename_input, input_budget);
-        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-    }
+    input_line.extend(
+        app.rename_input
+            .render_spans(input_budget, "reset to original title"),
+    );
 
-    let orig_line = if s.is_renamed() || app.rename_input != s.original_title {
+    let orig_line = if s.is_renamed() || app.rename_input.as_str() != s.original_title {
         let orig = truncate_width(&s.original_title, inner_w.saturating_sub(6));
         Line::from(vec![
             Span::styled("orig  ", Style::default().fg(COL_DIM)),
@@ -2571,17 +2733,10 @@ fn render_export_modal(frame: &mut Frame, app: &App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    if app.export_input.is_empty() {
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        input_line.push(Span::styled(
-            truncate_width("~/thrdr-export.zip", input_budget),
-            Style::default().fg(COL_DIM),
-        ));
-    } else {
-        let visible = tail_width(&app.export_input, input_budget);
-        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-    }
+    input_line.extend(
+        app.export_input
+            .render_spans(input_budget, "~/thrdr-export.zip"),
+    );
 
     let info_line = if let Some(err) = &app.export_error {
         Line::from(Span::styled(
@@ -2641,17 +2796,10 @@ fn render_import_modal(frame: &mut Frame, app: &App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    if app.import_input.is_empty() {
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        input_line.push(Span::styled(
-            truncate_width("~/thrdr-export.zip", input_budget),
-            Style::default().fg(COL_DIM),
-        ));
-    } else {
-        let visible = tail_width(&app.import_input, input_budget);
-        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-    }
+    input_line.extend(
+        app.import_input
+            .render_spans(input_budget, "~/thrdr-export.zip"),
+    );
 
     let active_pill = Style::default()
         .fg(Color::Black)
@@ -3343,7 +3491,7 @@ mod tests {
 
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert_eq!(app.focus, Focus::RenameModal);
-        assert_eq!(app.rename_input, "Original title");
+        assert_eq!(app.rename_input.as_str(), "Original title");
 
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
         for c in "Custom label".chars() {
@@ -3501,10 +3649,10 @@ mod tests {
         assert_eq!(app.selected, 0);
         assert!(app.marked.is_empty());
 
-        // Space toggles current row and advances cursor down 1
+        // Space toggles current row without advancing cursor
         handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.marked.len(), 1);
-        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected, 0);
 
         // 'a' marks all filtered hits, pressing 'a' again unmarks all
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
@@ -3516,8 +3664,16 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::ExportModal);
         assert_eq!(app.export_targets.len(), 1);
-        assert!(app.export_input.starts_with("~/thrdr-export-"));
-        assert!(app.export_input.ends_with(".zip"));
+        assert!(app.export_input.as_str().starts_with("~/thrdr-export-"));
+        assert!(app.export_input.as_str().ends_with(".zip"));
+
+        // Left/Right arrow keys move cursor for mid-string editing in ExportModal
+        for _ in 0..4 {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert!(app.export_input.as_str().ends_with("-1.zip"));
 
         // Esc returns to SelectMode, then select all and export to a temp zip
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
