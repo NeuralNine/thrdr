@@ -81,6 +81,7 @@ enum Focus {
     ExportModal,
     ImportModal,
     OpenWithModal,
+    HelpModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,6 +728,7 @@ struct App {
     available_tools: Vec<Tool>,
     open_with_tools: Vec<Tool>,
     open_with_selected: usize,
+    help_scroll: usize,
     status_msg: Option<(String, bool)>,
 }
 
@@ -797,6 +799,7 @@ impl App {
             available_tools: resume::available_tools(),
             open_with_tools: Vec::new(),
             open_with_selected: 0,
+            help_scroll: 0,
             status_msg: None,
         };
         app.refresh_hits();
@@ -1087,8 +1090,9 @@ impl App {
         self.refresh_hits();
     }
 
-    fn has_starred_sessions(&self) -> bool {
-        self.sessions.iter().any(|s| s.starred)
+    fn open_help_modal(&mut self) {
+        self.help_scroll = 0;
+        self.focus = Focus::HelpModal;
     }
 
     fn refresh_hits(&mut self) {
@@ -1746,6 +1750,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             return None;
         }
         Focus::OpenWithModal => return handle_open_with_key(app, key, ctrl, alt),
+        Focus::HelpModal => {
+            handle_help_key(app, key, ctrl);
+            return None;
+        }
         _ => {}
     }
 
@@ -1824,6 +1832,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             app.jump_group_tab((d as u8 - b'0') as usize);
             return None;
         }
+        KeyCode::F(1) => {
+            app.open_help_modal();
+            return None;
+        }
         _ => {}
     }
 
@@ -1834,7 +1846,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
         | Focus::SettingsModal
         | Focus::ExportModal
         | Focus::ImportModal
-        | Focus::OpenWithModal => {}
+        | Focus::OpenWithModal
+        | Focus::HelpModal => {}
         Focus::SelectMode => match key.code {
             KeyCode::Esc => app.exit_select_mode(),
             KeyCode::Char('e') if ctrl => app.exit_select_mode(),
@@ -1925,6 +1938,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                     app.refresh_hits();
                 }
             }
+            KeyCode::Char('?') if !ctrl && !alt && app.query.is_empty() => {
+                app.open_help_modal();
+            }
             KeyCode::Char(c) if !ctrl && !alt => {
                 app.query.push(c);
                 app.refresh_hits();
@@ -1934,6 +1950,32 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
     }
 
     None
+}
+
+fn handle_help_key(app: &mut App, key: KeyEvent, ctrl: bool) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::F(1) => app.focus = Focus::Sessions,
+        KeyCode::Char('q' | '?') if !ctrl => app.focus = Focus::Sessions,
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.help_scroll = app.help_scroll.saturating_add(1);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.help_scroll = app.help_scroll.saturating_sub(1);
+        }
+        KeyCode::Char('n') if ctrl => {
+            app.help_scroll = app.help_scroll.saturating_add(1);
+        }
+        KeyCode::Char('p') if ctrl => {
+            app.help_scroll = app.help_scroll.saturating_sub(1);
+        }
+        KeyCode::PageDown => {
+            app.help_scroll = app.help_scroll.saturating_add(6);
+        }
+        KeyCode::PageUp => {
+            app.help_scroll = app.help_scroll.saturating_sub(6);
+        }
+        _ => {}
+    }
 }
 
 fn handle_settings_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
@@ -2366,6 +2408,7 @@ fn render(frame: &mut Frame, app: &mut App) {
         Focus::ExportModal => render_export_modal(frame, app),
         Focus::ImportModal => render_import_modal(frame, app),
         Focus::OpenWithModal => render_open_with_modal(frame, app),
+        Focus::HelpModal => render_help_modal(frame, app),
         _ => {}
     }
 }
@@ -2504,83 +2547,54 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Build filter chips on the right side of the search bar.
-    let tool_chip = match app.filters.tool {
-        Some(t) => Span::styled(
+    // Only show active filter chips on the right side of the search bar.
+    let mut chips: Vec<Span> = Vec::new();
+    if let Some(t) = app.filters.tool {
+        chips.push(Span::styled(
             format!(" {t} "),
             Style::default()
                 .fg(Color::Black)
                 .bg(tool_color(t))
                 .add_modifier(Modifier::BOLD),
-        ),
-        None => Span::styled(" tool:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG)),
-    };
-
-    let time_chip = if app.filters.time_range != search::TimeRange::All {
-        Span::styled(
+        ));
+    }
+    if app.filters.time_range != search::TimeRange::All {
+        chips.push(Span::styled(
             format!(" {} ", app.filters.time_range.label()),
             Style::default()
                 .fg(Color::Black)
                 .bg(COL_ACCENT)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(" time:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG))
-    };
-
-    let dir_chip = match &app.filters.cwd {
-        Some(c) => {
-            let short = shorten_path(c, Some(&app.home));
-            let compact = truncate_chars(&short, 20);
-            Span::styled(
-                format!(" {compact} "),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(COL_ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            )
-        }
-        None => Span::styled(" dir:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG)),
-    };
-
-    let tag_chip = match &app.filters.tag {
-        Some(t) => Some(Span::styled(
+        ));
+    }
+    if let Some(c) = &app.filters.cwd {
+        let short = shorten_path(c, Some(&app.home));
+        let compact = truncate_chars(&short, 20);
+        chips.push(Span::styled(
+            format!(" {compact} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(t) = &app.filters.tag {
+        chips.push(Span::styled(
             format!(" #{t} "),
             Style::default()
                 .fg(Color::Black)
                 .bg(app.meta.tag_color(t).to_ratatui())
                 .add_modifier(Modifier::BOLD),
-        )),
-        None if !app.meta.tags.is_empty() => Some(Span::styled(
-            " tag:all ",
-            Style::default().fg(COL_DIM).bg(COL_BAR_BG),
-        )),
-        None => None,
-    };
-
-    let star_chip = if app.filters.starred_only {
-        Some(Span::styled(
+        ));
+    }
+    if app.filters.starred_only {
+        chips.push(Span::styled(
             " ★ starred ",
             Style::default()
                 .fg(Color::Black)
                 .bg(COL_STAR)
                 .add_modifier(Modifier::BOLD),
-        ))
-    } else if app.has_starred_sessions() {
-        Some(Span::styled(
-            " ★:all ",
-            Style::default().fg(COL_DIM).bg(COL_BAR_BG),
-        ))
-    } else {
-        None
-    };
-
-    let mut chips = vec![tool_chip, time_chip, dir_chip];
-    if let Some(chip) = tag_chip {
-        chips.push(chip);
-    }
-    if let Some(chip) = star_chip {
-        chips.push(chip);
+        ));
     }
     let chips_len: usize = chips
         .iter()
@@ -2612,7 +2626,7 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
 
     let inner_w = inner.width as usize;
     let gap = inner_w.saturating_sub(left_len + chips_len);
-    if gap >= 2 {
+    if !chips.is_empty() && gap >= 2 {
         left_spans.push(Span::raw(" ".repeat(gap)));
         for (i, chip) in chips.into_iter().enumerate() {
             if i > 0 {
@@ -3311,22 +3325,12 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 
     let pairs: &[(&str, &str)] = match app.focus {
         Focus::Sessions => &[
-            ("↑↓", "move"),
             ("⏎", "resume"),
-            ("⇧⏎", "open with"),
-            ("Tab", "tool"),
-            ("⇧Tab", "tag"),
-            ("Alt+s", "★"),
-            ("^F", "dirs"),
+            ("⇧⏎", "open"),
             ("^S", "star"),
-            ("^R", "rename"),
             ("^G", "tags"),
-            ("^E", "export"),
-            ("^/", "find"),
             ("^O", "settings"),
-            ("^T", "time"),
-            ("Alt+jk", "scroll"),
-            ("Esc", "quit"),
+            ("?", "keys"),
         ],
         Focus::SelectMode => &[
             ("↑↓/jk", "move"),
@@ -3377,6 +3381,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("Esc", "cancel"),
         ],
         Focus::OpenWithModal => &[("↑↓", "select"), ("⏎", "open"), ("Esc", "cancel")],
+        Focus::HelpModal => &[("↑↓", "scroll"), ("Esc", "close")],
     };
 
     let max_w = area.width as usize;
@@ -4309,6 +4314,134 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_help_modal(frame: &mut Frame, app: &mut App) {
+    let sections: &[(&str, &[(&str, &str)])] = &[
+        (
+            "Navigation",
+            &[
+                ("↑↓ / ^j ^k", "Move selection"),
+                ("⏎", "Resume session"),
+                ("⇧⏎ / ^X", "Open with / handoff"),
+                ("Alt+jk / Alt+↑↓", "Scroll preview"),
+                ("Esc", "Clear search / filters / quit"),
+            ],
+        ),
+        (
+            "Organize",
+            &[
+                ("^S", "Star / unstar session"),
+                ("^G", "Tags (create, toggle, color)"),
+                ("Alt+g", "Groups (create, assign, delete)"),
+                ("^R", "Rename session (thrdr only)"),
+                ("^E", "Select mode (export / import)"),
+            ],
+        ),
+        (
+            "Filter & Search",
+            &[
+                ("Tab", "Cycle tool filter"),
+                ("⇧Tab", "Cycle tag filter"),
+                ("Alt+s", "Toggle starred-only filter"),
+                ("Alt+hl / Alt+1-9", "Switch group tab"),
+                ("^F", "Toggle folder browser"),
+                ("^T", "Cycle time range"),
+                ("^/", "Search within session"),
+                ("^W", "Clear search query"),
+            ],
+        ),
+        (
+            "App",
+            &[
+                ("^O", "Settings"),
+                ("? / F1", "Keybindings help"),
+                ("^C", "Quit"),
+            ],
+        ),
+    ];
+
+    let mut content: Vec<Line> = Vec::new();
+    for (s_idx, (heading, entries)) in sections.iter().enumerate() {
+        if s_idx > 0 {
+            content.push(Line::raw(""));
+        }
+        content.push(Line::from(Span::styled(
+            (*heading).to_string(),
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (key, desc) in *entries {
+            let key_w = display_width(key);
+            let pad = 18usize.saturating_sub(key_w).max(2);
+            content.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    (*key).to_string(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" ".repeat(pad)),
+                Span::styled((*desc).to_string(), Style::default().fg(COL_MUTED)),
+            ]));
+        }
+    }
+
+    let max_body = frame.area().height.saturating_sub(8).clamp(6, 28) as usize;
+    let body_rows = content.len().min(max_body);
+    let height = (body_rows + 4) as u16;
+    let width = frame.area().width.saturating_sub(4).clamp(44, 60);
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![Span::styled(
+        " Keybindings ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let max_scroll = content.len().saturating_sub(body_rows);
+    app.help_scroll = app.help_scroll.min(max_scroll);
+
+    let mut lines: Vec<Line> = content
+        .into_iter()
+        .skip(app.help_scroll)
+        .take(body_rows)
+        .collect();
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    )));
+    lines.push(Line::from(hint_spans(&[
+        ("↑↓", "scroll"),
+        ("Esc / ?", "close"),
+    ])));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    if max_scroll > 0 {
+        let mut sb_state = ScrollbarState::new(max_scroll + 1).position(app.help_scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(Color::Indexed(237)))
+            .thumb_style(Style::default().fg(COL_DIM));
+        let sb_area = Rect {
+            x: popup.x + popup.width.saturating_sub(1),
+            y: popup.y + 1,
+            width: 1,
+            height: body_rows as u16,
+        };
+        frame.render_stateful_widget(scrollbar, sb_area, &mut sb_state);
+    }
+}
+
 fn color_swatch_spans(active: TagColor, bg: Option<Color>) -> Vec<Span<'static>> {
     let mut spans = Vec::with_capacity(TagColor::ALL.len() * 3);
     let bracket_style = apply_bg(Style::default().fg(COL_MUTED), bg);
@@ -5048,7 +5181,7 @@ mod tests {
         assert!(dst_app.marked.is_empty());
 
         terminal.draw(|f| render(f, &mut dst_app)).unwrap();
-        assert!(buffer_text(terminal.backend().buffer()).contains("^E export"));
+        assert!(buffer_text(terminal.backend().buffer()).contains("? keys"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5233,9 +5366,11 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
-        // Sessions footer shows ⇧⏎ open with
+        // Sessions footer shows core shortcuts
         terminal.draw(|f| render(f, &mut app)).unwrap();
-        assert!(buffer_text(terminal.backend().buffer()).contains("⇧⏎ open with"));
+        let footer = buffer_text(terminal.backend().buffer());
+        assert!(footer.contains("⇧⏎ open"));
+        assert!(footer.contains("? keys"));
 
         // Trigger via Ctrl+X, navigate down, and press Enter for Handoff
         assert!(
@@ -5365,15 +5500,16 @@ mod tests {
         assert_eq!(app.sessions[app.hits[0].index].id, "old-1");
         assert_eq!(app.selected, 0);
 
-        // Render shows ★ badge, ★:all chip, and footer hints.
+        // Render shows ★ badge and core footer hints without inactive filter chip noise.
         let backend = ratatui::backend::TestBackend::new(115, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("★ Older chat"));
-        assert!(text.contains("★:all"));
+        assert!(!text.contains("★:all"));
+        assert!(!text.contains("tool:all"));
         assert!(text.contains("^S star"));
-        assert!(text.contains("Alt+s ★"));
+        assert!(text.contains("? keys"));
 
         // Alt+s filters down to starred sessions only and lights up the ★ starred chip.
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
@@ -5528,6 +5664,49 @@ mod tests {
 
         let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&settings_path);
+    }
+
+    #[test]
+    fn active_only_chips_and_help_modal() {
+        let mut app = sample_app("Help test", "help_modal");
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // With no active filters, no *:all chips clutter the search bar.
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let clean = buffer_text(terminal.backend().buffer());
+        assert!(!clean.contains("tool:all"));
+        assert!(!clean.contains("time:all"));
+        assert!(!clean.contains("dir:all"));
+
+        // Activating a tool filter renders only that active chip.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let filtered = buffer_text(terminal.backend().buffer());
+        assert!(filtered.contains(" claude "));
+        assert!(!filtered.contains("time:all"));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // '?' on empty search opens HelpModal; '?' with non-empty query types normally.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::HelpModal);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let help = buffer_text(terminal.backend().buffer());
+        assert!(help.contains("Keybindings"));
+        assert!(help.contains("Groups (create, assign, delete)"));
+        assert!(help.contains("Select mode (export / import)"));
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
+        // Typing into search bar still lets '?' be typed as part of a query; F1 still opens help.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+        assert_eq!(app.query, "a?");
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::HelpModal);
     }
 
     fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
