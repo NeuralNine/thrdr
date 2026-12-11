@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
+use chrono::Local;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -24,6 +25,7 @@ use crate::meta::{MetaStore, Settings, TagColor, normalize_tag};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume;
 use crate::search::{self, Filters, MatchLoc, SearchHit};
+use crate::transfer::{self, ImportMode};
 
 /// Configuration passed into `tui::run`.
 pub struct RunOptions {
@@ -60,11 +62,14 @@ const COL_BAR_BG: Color = Color::Indexed(235);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Sessions,
+    SelectMode,
     Folders,
     PreviewSearch,
     RenameModal,
     TagModal,
     SettingsModal,
+    ExportModal,
+    ImportModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +383,14 @@ struct App {
     tag_selected: usize,
     tag_scroll: usize,
     new_tag_color: TagColor,
+    marked: HashSet<String>,
+    export_input: String,
+    export_targets: Vec<usize>,
+    export_error: Option<String>,
+    import_input: String,
+    import_mode: ImportMode,
+    import_error: Option<String>,
+    status_msg: Option<(String, bool)>,
 }
 
 impl App {
@@ -423,6 +436,14 @@ impl App {
             tag_selected: 0,
             tag_scroll: 0,
             new_tag_color,
+            marked: HashSet::new(),
+            export_input: String::new(),
+            export_targets: Vec::new(),
+            export_error: None,
+            import_input: String::new(),
+            import_mode: ImportMode::Native,
+            import_error: None,
+            status_msg: None,
         };
         app.refresh_hits();
         app
@@ -631,6 +652,171 @@ impl App {
             self.new_tag_color = TagColor::ALL[self.meta.tags.len() % TagColor::ALL.len()];
             self.focus = Focus::TagModal;
         }
+    }
+
+    fn enter_select_mode(&mut self) {
+        self.marked.clear();
+        self.focus = Focus::SelectMode;
+    }
+
+    fn exit_select_mode(&mut self) {
+        self.marked.clear();
+        self.focus = Focus::Sessions;
+    }
+
+    fn toggle_mark_current_and_advance(&mut self) {
+        let Some(idx) = self.selected_session_idx() else {
+            return;
+        };
+        let key = self.sessions[idx].storage_key();
+        if !self.marked.remove(&key) {
+            self.marked.insert(key);
+        }
+        self.move_session(1);
+    }
+
+    fn toggle_mark_all_filtered(&mut self) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let all_marked = self
+            .hits
+            .iter()
+            .all(|h| self.marked.contains(&self.sessions[h.index].storage_key()));
+        if all_marked {
+            for h in &self.hits {
+                self.marked.remove(&self.sessions[h.index].storage_key());
+            }
+        } else {
+            for h in &self.hits {
+                self.marked.insert(self.sessions[h.index].storage_key());
+            }
+        }
+    }
+
+    fn open_export_modal(&mut self) {
+        let targets: Vec<usize> = if !self.marked.is_empty() {
+            self.sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| self.marked.contains(&s.storage_key()).then_some(i))
+                .collect()
+        } else if let Some(idx) = self.selected_session_idx() {
+            vec![idx]
+        } else {
+            return;
+        };
+        self.export_targets = targets;
+        self.export_input = format!(
+            "~/thrdr-export-{}.zip",
+            Local::now().format("%Y%m%d-%H%M")
+        );
+        self.export_error = None;
+        self.focus = Focus::ExportModal;
+    }
+
+    fn open_import_modal(&mut self) {
+        self.import_input.clear();
+        self.import_mode = ImportMode::Native;
+        self.import_error = None;
+        self.focus = Focus::ImportModal;
+    }
+
+    fn execute_export(&mut self) {
+        let raw = self.export_input.trim();
+        if raw.is_empty() {
+            self.export_error = Some("Enter a destination .zip path".to_string());
+            return;
+        }
+        let dest = transfer::expand_tilde_str(raw, &self.home);
+        let targets: Vec<&Session> = self
+            .export_targets
+            .iter()
+            .filter_map(|&i| self.sessions.get(i))
+            .collect();
+        if targets.is_empty() {
+            self.export_error = Some("No sessions selected".to_string());
+            return;
+        }
+        match transfer::export_sessions(&targets, &self.meta, &dest) {
+            Ok(summary) => {
+                let short = shorten_path(&summary.path.to_string_lossy(), Some(&self.home));
+                let s = if summary.session_count == 1 { "" } else { "s" };
+                self.marked.clear();
+                self.export_targets.clear();
+                self.export_error = None;
+                self.focus = Focus::Sessions;
+                self.status_msg = Some((
+                    format!(
+                        "Exported {} session{s} → {} ({})",
+                        summary.session_count,
+                        short,
+                        transfer::format_bytes(summary.bytes)
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.export_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn execute_import(&mut self) {
+        let raw = self
+            .import_input
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        if raw.is_empty() {
+            self.import_error = Some("Enter a .zip archive path".to_string());
+            return;
+        }
+        let src = transfer::expand_tilde_str(raw, &self.home);
+        match transfer::import_archive(
+            &src,
+            &self.home,
+            &mut self.meta,
+            &self.meta_path,
+            self.import_mode,
+            None,
+        ) {
+            Ok(summary) => {
+                self.reload_sessions_and_meta();
+                self.marked.clear();
+                self.import_error = None;
+                self.focus = Focus::Sessions;
+                let total = summary.total_imported();
+                let s = if total == 1 { "" } else { "s" };
+                let detail = if summary.skipped_existing > 0 {
+                    format!(
+                        "{} native, {} handoff, {} skipped",
+                        summary.imported_native, summary.imported_handoff, summary.skipped_existing
+                    )
+                } else {
+                    format!(
+                        "{} native, {} handoff",
+                        summary.imported_native, summary.imported_handoff
+                    )
+                };
+                self.status_msg = Some((format!("Imported {total} session{s} ({detail})"), false));
+            }
+            Err(err) => {
+                self.import_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn reload_sessions_and_meta(&mut self) {
+        self.meta = MetaStore::load(&self.meta_path);
+        let include_subagents = self.subagents_loaded || self.filters.include_subagents;
+        let imported_dir = transfer::imported_dir_from_meta(&self.meta_path, &self.home);
+        let mut sessions =
+            discover::load_all_with_imported_dir(&self.home, &imported_dir, None, include_subagents);
+        self.meta.apply_to_sessions(&mut sessions);
+        self.sessions = sessions;
+        self.wrapped_preview = None;
+        self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+        self.refresh_hits();
     }
 
     fn tag_modal_items(&self) -> Vec<TagModalItem> {
@@ -857,6 +1043,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
         return Some(None);
     }
 
+    app.status_msg = None;
+
     // Modals capture all keys so global shortcuts never trigger behind them.
     match app.focus {
         Focus::RenameModal => {
@@ -871,12 +1059,23 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             handle_settings_key(app, key, ctrl, alt);
             return None;
         }
+        Focus::ExportModal => {
+            handle_export_key(app, key, ctrl, alt);
+            return None;
+        }
+        Focus::ImportModal => {
+            handle_import_key(app, key, ctrl, alt);
+            return None;
+        }
         _ => {}
     }
 
     // In Unix terminals, Ctrl+/ sends ASCII 0x1F, which crossterm decodes as Ctrl+'7'
     // (modern protocols send Ctrl+'/', Windows/others send Ctrl+'_').
-    if ctrl && matches!(key.code, KeyCode::Char('/' | '_' | '7')) {
+    if ctrl
+        && matches!(key.code, KeyCode::Char('/' | '_' | '7'))
+        && app.focus != Focus::SelectMode
+    {
         if app.focus == Focus::PreviewSearch {
             app.focus = Focus::Sessions;
         } else if app.selected_session_idx().is_some() {
@@ -930,7 +1129,26 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     }
 
     match app.focus {
-        Focus::RenameModal | Focus::TagModal | Focus::SettingsModal => {}
+        Focus::RenameModal
+        | Focus::TagModal
+        | Focus::SettingsModal
+        | Focus::ExportModal
+        | Focus::ImportModal => {}
+        Focus::SelectMode => match key.code {
+            KeyCode::Esc => app.exit_select_mode(),
+            KeyCode::Char('e') if ctrl => app.exit_select_mode(),
+            KeyCode::Up => app.move_session(-1),
+            KeyCode::Down => app.move_session(1),
+            KeyCode::Char('k') if !alt => app.move_session(-1),
+            KeyCode::Char('j') if !alt => app.move_session(1),
+            KeyCode::Char('p') if ctrl => app.move_session(-1),
+            KeyCode::Char('n') if ctrl => app.move_session(1),
+            KeyCode::Char(' ') if !ctrl && !alt => app.toggle_mark_current_and_advance(),
+            KeyCode::Char('a') if !ctrl && !alt => app.toggle_mark_all_filtered(),
+            KeyCode::Enter => app.open_export_modal(),
+            KeyCode::Char('i') if !ctrl && !alt => app.open_import_modal(),
+            _ => {}
+        },
         Focus::PreviewSearch => match key.code {
             KeyCode::Esc => {
                 app.preview_query.clear();
@@ -973,6 +1191,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             KeyCode::Char('n' | 'j') if ctrl => app.move_session(1),
             KeyCode::Char('r') if ctrl => app.open_rename_modal(),
             KeyCode::Char('g') if ctrl => app.open_tag_modal(),
+            KeyCode::Char('e') if ctrl => app.enter_select_mode(),
             KeyCode::Char('o') if ctrl => app.open_settings_modal(),
             KeyCode::Char('w') if ctrl => {
                 app.query.clear();
@@ -1048,6 +1267,63 @@ fn handle_rename_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
             app.rename_input.pop();
         }
         KeyCode::Char(c) if !ctrl && !alt => app.rename_input.push(c),
+        _ => {}
+    }
+}
+
+fn handle_export_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => {
+            app.export_error = None;
+            app.focus = Focus::SelectMode;
+        }
+        KeyCode::Enter => app.execute_export(),
+        KeyCode::Char('w' | 'u') if ctrl => {
+            app.export_input.clear();
+            app.export_error = None;
+        }
+        KeyCode::Backspace => {
+            app.export_input.pop();
+            app.export_error = None;
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            app.export_input.push(c);
+            app.export_error = None;
+        }
+        _ => {}
+    }
+}
+
+fn handle_import_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => {
+            app.import_error = None;
+            app.focus = if app.marked.is_empty() {
+                Focus::Sessions
+            } else {
+                Focus::SelectMode
+            };
+        }
+        KeyCode::Tab | KeyCode::BackTab => {
+            app.import_mode = match app.import_mode {
+                ImportMode::Native => ImportMode::ArchiveOnly,
+                ImportMode::ArchiveOnly => ImportMode::Native,
+            };
+            app.import_error = None;
+        }
+        KeyCode::Enter => app.execute_import(),
+        KeyCode::Char('w' | 'u') if ctrl => {
+            app.import_input.clear();
+            app.import_error = None;
+        }
+        KeyCode::Backspace => {
+            app.import_input.pop();
+            app.import_error = None;
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            app.import_input.push(c);
+            app.import_error = None;
+        }
         _ => {}
     }
 }
@@ -1203,6 +1479,8 @@ fn render(frame: &mut Frame, app: &mut App) {
         Focus::RenameModal => render_rename_modal(frame, app),
         Focus::TagModal => render_tag_modal(frame, app),
         Focus::SettingsModal => render_settings_modal(frame, app),
+        Focus::ExportModal => render_export_modal(frame, app),
+        Focus::ImportModal => render_import_modal(frame, app),
         _ => {}
     }
 }
@@ -1367,7 +1645,24 @@ fn render_folders(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = pane_block(" Sessions ", app.focus == Focus::Sessions);
+    let select_mode = matches!(app.focus, Focus::SelectMode | Focus::ExportModal);
+    let title: Line = if select_mode {
+        Line::from(vec![
+            Span::raw(" Sessions "),
+            Span::styled(
+                format!("· {} selected ", app.marked.len()),
+                Style::default()
+                    .fg(COL_ASSISTANT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(" Sessions ")
+    };
+    let block = pane_block(
+        title,
+        matches!(app.focus, Focus::Sessions | Focus::SelectMode),
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1423,26 +1718,40 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
             Span::raw(" ")
         };
 
-        // Line 1: marker + optional tree branch + tool dot + truncated title + relative date
+        // Line 1: marker + optional checkmark + optional tree branch + tool dot + truncated title + relative date
         let rel_date = s.relative_date();
         let date_w = display_width(&rel_date);
         let branch_style = apply_bg(Style::default().fg(COL_BORDER), bg);
 
-        let (prefix_w, mut line1) = if let Some(branch) = hit.tree_branch {
-            (
-                7, // "▎  ├ ● "
-                vec![
-                    marker.clone(),
-                    Span::styled(format!("  {branch} "), branch_style),
-                    Span::styled("● ", dot),
-                ],
-            )
+        let mut line1 = vec![marker.clone()];
+        let mut prefix_w = 1usize;
+
+        if select_mode {
+            let is_marked = app.marked.contains(&s.storage_key());
+            if is_marked {
+                line1.push(Span::styled(
+                    " ✓",
+                    apply_bg(
+                        Style::default()
+                            .fg(COL_ASSISTANT)
+                            .add_modifier(Modifier::BOLD),
+                        bg,
+                    ),
+                ));
+            } else {
+                line1.push(Span::styled(" ·", dim));
+            }
+            prefix_w += 2;
+        }
+
+        if let Some(branch) = hit.tree_branch {
+            line1.push(Span::styled(format!("  {branch} "), branch_style));
+            line1.push(Span::styled("● ", dot));
+            prefix_w += 6;
         } else {
-            (
-                4, // "▎ ● "
-                vec![marker.clone(), Span::styled(" ● ", dot)],
-            )
-        };
+            line1.push(Span::styled(" ● ", dot));
+            prefix_w += 3;
+        }
         let title_budget = inner_w.saturating_sub(prefix_w + date_w + 2);
         let title_text = truncate_width(&s.title, title_budget);
         let title_w = display_width(&title_text);
@@ -1454,11 +1763,16 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         line1.push(Span::styled(rel_date, dim));
 
-        // Line 2: marker + indent + optional sub badge + tool name + separator + snippet or folder/tags
+        // Line 2: marker + indent + optional sub/imported badge + tool name + separator + snippet or folder/tags
         let tool_name = s.tool.to_string();
         let tool_w = display_width(&tool_name);
         let mut line2 = vec![marker];
         let mut sub_prefix_w = 1;
+
+        if select_mode {
+            line2.push(Span::styled("  ", dim));
+            sub_prefix_w += 2;
+        }
 
         if let Some(branch) = hit.tree_branch {
             let cont = if branch == '├' { '│' } else { ' ' };
@@ -1472,6 +1786,11 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         if s.is_subagent() {
             line2.push(Span::styled("sub · ", dim));
             sub_prefix_w += 6;
+        }
+
+        if s.is_imported() {
+            line2.push(Span::styled("imported · ", dim));
+            sub_prefix_w += 11;
         }
 
         line2.push(Span::styled(tool_name, dot));
@@ -1912,6 +2231,30 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    if app.focus == Focus::Sessions
+        && let Some((msg, is_err)) = &app.status_msg
+    {
+        let (icon, icon_color, msg_color) = if *is_err {
+            ("✗ ", Color::Red, Color::Red)
+        } else {
+            ("✓ ", COL_ASSISTANT, COL_MUTED)
+        };
+        let budget = (area.width as usize).saturating_sub(3);
+        let text = truncate_width(msg, budget);
+        let line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                icon,
+                Style::default()
+                    .fg(icon_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(text, Style::default().fg(msg_color)),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let pairs: &[(&str, &str)] = match app.focus {
         Focus::Sessions => &[
             ("↑↓", "move"),
@@ -1921,11 +2264,20 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("^F", "dirs"),
             ("^R", "rename"),
             ("^G", "tags"),
+            ("^E", "export"),
             ("^/", "find"),
             ("^O", "settings"),
             ("^T", "time"),
             ("Alt+jk", "scroll"),
             ("Esc", "quit"),
+        ],
+        Focus::SelectMode => &[
+            ("↑↓/jk", "move"),
+            ("Space", "toggle"),
+            ("a", "all"),
+            ("⏎", "export"),
+            ("i", "import"),
+            ("Esc", "cancel"),
         ],
         Focus::Folders => &[
             ("↑↓/jk", "move"),
@@ -1951,6 +2303,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("↑↓", "select"),
             ("⏎/←→", "toggle"),
             ("Esc", "done"),
+        ],
+        Focus::ExportModal => &[("⏎", "export"), ("^W", "clear"), ("Esc", "back")],
+        Focus::ImportModal => &[
+            ("⏎", "import"),
+            ("Tab", "mode"),
+            ("^W", "clear"),
+            ("Esc", "cancel"),
         ],
     };
 
@@ -2179,6 +2538,172 @@ fn render_rename_modal(frame: &mut Frame, app: &App) {
 
     frame.render_widget(
         Paragraph::new(vec![Line::from(input_line), orig_line, divider, hints]),
+        inner,
+    );
+}
+
+fn render_export_modal(frame: &mut Frame, app: &App) {
+    let count = app.export_targets.len();
+    let s = if count == 1 { "" } else { "s" };
+    let width = frame.area().width.saturating_sub(4).clamp(40, 68);
+    let popup = centered_rect(width, 6, frame.area());
+
+    let title = Line::from(vec![
+        Span::styled(
+            " Export ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("· {count} session{s} "), Style::default().fg(COL_DIM)),
+    ]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let input_budget = inner_w.saturating_sub(3);
+    let mut input_line = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.export_input.is_empty() {
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        input_line.push(Span::styled(
+            truncate_width("~/thrdr-export.zip", input_budget),
+            Style::default().fg(COL_DIM),
+        ));
+    } else {
+        let visible = tail_width(&app.export_input, input_budget);
+        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+    }
+
+    let info_line = if let Some(err) = &app.export_error {
+        Line::from(Span::styled(
+            truncate_width(err, inner_w),
+            Style::default().fg(Color::Red),
+        ))
+    } else {
+        Line::from(vec![
+            Span::styled("zip   ", Style::default().fg(COL_DIM)),
+            Span::styled(
+                truncate_width("manifest + raw logs + transcript.md", inner_w.saturating_sub(6)),
+                Style::default().fg(COL_DIM),
+            ),
+        ])
+    };
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
+    let hints = Line::from(hint_spans(&[
+        ("⏎", "export"),
+        ("^W", "clear"),
+        ("Esc", "back"),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(vec![Line::from(input_line), info_line, divider, hints]),
+        inner,
+    );
+}
+
+fn render_import_modal(frame: &mut Frame, app: &App) {
+    let width = frame.area().width.saturating_sub(4).clamp(44, 68);
+    let popup = centered_rect(width, 7, frame.area());
+
+    let title = Line::from(vec![
+        Span::styled(
+            " Import ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("· zip archive ", Style::default().fg(COL_DIM)),
+    ]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let input_budget = inner_w.saturating_sub(3);
+    let mut input_line = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.import_input.is_empty() {
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        input_line.push(Span::styled(
+            truncate_width("~/thrdr-export.zip", input_budget),
+            Style::default().fg(COL_DIM),
+        ));
+    } else {
+        let visible = tail_width(&app.import_input, input_budget);
+        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+    }
+
+    let active_pill = Style::default()
+        .fg(Color::Black)
+        .bg(COL_ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let inactive_pill = Style::default().fg(COL_DIM);
+    let mode_line = match app.import_mode {
+        ImportMode::Native => Line::from(vec![
+            Span::styled("mode  ", Style::default().fg(COL_DIM)),
+            Span::styled(" native (agy → handoff) ", active_pill),
+            Span::raw("  "),
+            Span::styled("archive only", inactive_pill),
+        ]),
+        ImportMode::ArchiveOnly => Line::from(vec![
+            Span::styled("mode  ", Style::default().fg(COL_DIM)),
+            Span::styled("native (agy → handoff)", inactive_pill),
+            Span::raw("  "),
+            Span::styled(" archive only ", active_pill),
+        ]),
+    };
+
+    let info_line = if let Some(err) = &app.import_error {
+        Line::from(Span::styled(
+            truncate_width(err, inner_w),
+            Style::default().fg(Color::Red),
+        ))
+    } else {
+        Line::from(Span::styled(
+            truncate_width("never overwrites existing sessions", inner_w),
+            Style::default().fg(COL_DIM),
+        ))
+    };
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
+    let hints = Line::from(hint_spans(&[
+        ("⏎", "import"),
+        ("Tab", "mode"),
+        ("^W", "clear"),
+        ("Esc", "cancel"),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(input_line),
+            mode_line,
+            info_line,
+            divider,
+            hints,
+        ]),
         inner,
     );
 }
@@ -2906,5 +3431,191 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
         let _ = std::fs::remove_file(&app.settings_path);
+    }
+
+    #[test]
+    fn ctrl_e_select_mode_export_and_import_flow() {
+        let base = std::env::temp_dir().join(format!(
+            "thrdr-tui-transfer-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_home = base.join("src");
+        let dst_home = base.join("dst");
+        std::fs::create_dir_all(&src_home).unwrap();
+        std::fs::create_dir_all(&dst_home).unwrap();
+
+        let raw1 = src_home.join("c1.jsonl");
+        let raw2 = src_home.join("c2.jsonl");
+        std::fs::write(
+            &raw1,
+            "{\"type\":\"user\",\"sessionId\":\"c1\",\"cwd\":\"/tmp/p\",\"timestamp\":\"2026-11-15T10:30:00Z\",\"message\":{\"role\":\"user\",\"content\":\"First thread\"}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &raw2,
+            "{\"type\":\"user\",\"sessionId\":\"c2\",\"cwd\":\"/tmp/p\",\"timestamp\":\"2026-11-15T10:31:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Second thread\"}}\n",
+        )
+        .unwrap();
+
+        let s1 = Session::new(
+            "c1".to_string(),
+            Tool::Claude,
+            "First thread".to_string(),
+            Some("/tmp/p".to_string()),
+            None,
+            raw1,
+            vec![PreviewMessage {
+                is_user: true,
+                text: "First thread".to_string(),
+            }],
+        );
+        let s2 = Session::new(
+            "c2".to_string(),
+            Tool::Claude,
+            "Second thread".to_string(),
+            Some("/tmp/p".to_string()),
+            None,
+            raw2,
+            vec![PreviewMessage {
+                is_user: true,
+                text: "Second thread".to_string(),
+            }],
+        );
+
+        let mut app = App::new(RunOptions {
+            sessions: vec![s1, s2],
+            home: src_home.clone(),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            meta: MetaStore::default(),
+            meta_path: src_home.join(".local/share/thrdr/meta.json"),
+            settings: Settings::default(),
+            settings_path: src_home.join(".config/thrdr/config.json"),
+        });
+
+        // Ctrl+E enters SelectMode
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::SelectMode);
+        assert_eq!(app.selected, 0);
+        assert!(app.marked.is_empty());
+
+        // Space toggles current row and advances cursor down 1
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.marked.len(), 1);
+        assert_eq!(app.selected, 1);
+
+        // 'a' marks all filtered hits, pressing 'a' again unmarks all
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.marked.len(), 2);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.marked.is_empty());
+
+        // Enter with 0 marked opens ExportModal for the highlighted session
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::ExportModal);
+        assert_eq!(app.export_targets.len(), 1);
+        assert!(app.export_input.starts_with("~/thrdr-export-"));
+        assert!(app.export_input.ends_with(".zip"));
+
+        // Esc returns to SelectMode, then select all and export to a temp zip
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::SelectMode);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.export_targets.len(), 2);
+
+        let out_zip = base.join("out.zip");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        for c in out_zip.to_string_lossy().chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+        assert!(out_zip.is_file());
+        assert!(app.status_msg.as_ref().is_some_and(|(m, err)| !*err && m.contains("Exported 2 sessions")));
+
+        // On an empty destination app, Ctrl+E -> i opens ImportModal, Tab toggles mode, Enter imports live
+        let mut dst_app = App::new(RunOptions {
+            sessions: Vec::new(),
+            home: dst_home.clone(),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            meta: MetaStore::default(),
+            meta_path: dst_home.join(".local/share/thrdr/meta.json"),
+            settings: Settings::default(),
+            settings_path: dst_home.join(".config/thrdr/config.json"),
+        });
+
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(dst_app.focus, Focus::SelectMode);
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(dst_app.focus, Focus::ImportModal);
+        assert_eq!(dst_app.import_mode, ImportMode::Native);
+
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(dst_app.import_mode, ImportMode::ArchiveOnly);
+
+        for c in out_zip.to_string_lossy().chars() {
+            handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert_eq!(dst_app.focus, Focus::Sessions);
+        assert_eq!(dst_app.sessions.len(), 2);
+        assert!(dst_app.sessions.iter().all(|s| s.is_imported()));
+        assert!(dst_app.status_msg.as_ref().is_some_and(|(m, err)| !*err && m.contains("Imported 2 sessions")));
+
+        // Verify SelectMode navigation (j/k/Ctrl+j/Ctrl+k) and Ctrl+E exit clears selection.
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(dst_app.focus, Focus::SelectMode);
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(dst_app.selected, 1);
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(dst_app.selected, 0);
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(dst_app.marked.len(), 1);
+
+        // Render check across SelectMode, ExportModal, ImportModal, and Sessions (imported badge).
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut dst_app)).unwrap();
+        let buf_text = buffer_text(terminal.backend().buffer());
+        assert!(buf_text.contains("Sessions · 1 selected"));
+        assert!(buf_text.contains("imported ·"));
+
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut dst_app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Export"));
+
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        terminal.draw(|f| render(f, &mut dst_app)).unwrap();
+        let import_text = buffer_text(terminal.backend().buffer());
+        assert!(import_text.contains("native (agy → handoff)"));
+        assert!(import_text.contains("archive only"));
+
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(dst_app.focus, Focus::Sessions);
+        assert!(dst_app.marked.is_empty());
+
+        terminal.draw(|f| render(f, &mut dst_app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("^E export"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
     }
 }

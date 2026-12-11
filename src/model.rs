@@ -73,6 +73,7 @@ pub struct Session {
     pub cwd_lc: String,
     pub updated_at: Option<DateTime<Utc>>,
     pub path: PathBuf,
+    pub imported_transcript: Option<PathBuf>,
     pub messages: Vec<PreviewMessage>,
     pub searchable_lc: String,
 }
@@ -114,6 +115,7 @@ impl Session {
             cwd_lc,
             updated_at,
             path,
+            imported_transcript: None,
             messages,
             searchable_lc,
         }
@@ -124,8 +126,17 @@ impl Session {
         self
     }
 
+    pub fn with_imported_transcript(mut self, path: Option<PathBuf>) -> Self {
+        self.imported_transcript = path;
+        self
+    }
+
     pub fn is_subagent(&self) -> bool {
         self.parent_id.is_some()
+    }
+
+    pub fn is_imported(&self) -> bool {
+        self.imported_transcript.is_some()
     }
 
     /// Stable key used in `thrdr`'s local metadata store.

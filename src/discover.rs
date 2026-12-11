@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -9,9 +9,21 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::model::{PreviewMessage, Session, Tool};
+use crate::transfer::{self, IMPORTED_META_FILENAME, ImportedSessionRecord};
 
 /// Discover all sessions across every supported tool, sorted newest-first.
 pub fn load_all(home: &Path, filter: Option<Tool>, include_subagents: bool) -> Vec<Session> {
+    let imported_dir = transfer::default_imported_dir(home);
+    load_all_with_imported_dir(home, &imported_dir, filter, include_subagents)
+}
+
+/// Discover all native sessions plus imported sessions stored under `imported_dir`.
+pub fn load_all_with_imported_dir(
+    home: &Path,
+    imported_dir: &Path,
+    filter: Option<Tool>,
+    include_subagents: bool,
+) -> Vec<Session> {
     let mut sessions = Vec::new();
 
     if filter.is_none() || filter == Some(Tool::Claude) {
@@ -25,6 +37,15 @@ pub fn load_all(home: &Path, filter: Option<Tool>, include_subagents: bool) -> V
     }
     if filter.is_none() || filter == Some(Tool::Omp) {
         sessions.extend(load_omp(home));
+    }
+
+    let native_keys: HashSet<(Tool, String)> =
+        sessions.iter().map(|s| (s.tool, s.id.clone())).collect();
+
+    for imported in load_imported(imported_dir, filter) {
+        if !native_keys.contains(&(imported.tool, imported.id.clone())) {
+            sessions.push(imported);
+        }
     }
 
     sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -748,6 +769,126 @@ fn parse_omp_file(path: &Path) -> Option<Session> {
         path.to_path_buf(),
         messages,
     ))
+}
+
+fn load_imported(imported_dir: &Path, filter: Option<Tool>) -> Vec<Session> {
+    if !imported_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(imported_dir) else {
+        return Vec::new();
+    };
+    let dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    parse_parallel(dirs, |dir| parse_imported_dir(dir, filter))
+}
+
+fn parse_imported_dir(dir: &Path, filter: Option<Tool>) -> Option<Session> {
+    let meta_path = dir.join(IMPORTED_META_FILENAME);
+    let raw_meta = fs::read_to_string(&meta_path).ok()?;
+    let record: ImportedSessionRecord = serde_json::from_str(&raw_meta).ok()?;
+
+    if filter.is_some_and(|t| t != record.tool) {
+        return None;
+    }
+
+    let raw_path = dir.join(&record.raw_filename);
+    let transcript_path = dir.join(&record.transcript_filename);
+
+    let parsed = if raw_path.is_file() {
+        match record.tool {
+            Tool::Claude => parse_claude_file(&raw_path, None),
+            Tool::Codex => parse_codex_file(&raw_path, &HashMap::new()),
+            Tool::Agy => parse_agy_file(dir, &raw_path, true),
+            Tool::Omp => parse_omp_file(&raw_path),
+        }
+    } else {
+        None
+    };
+
+    let (parsed_title, parsed_cwd, parsed_ts, mut messages) = match parsed {
+        Some(s) => (Some(s.original_title), s.cwd, s.updated_at, s.messages),
+        None => (None, None, None, Vec::new()),
+    };
+
+    if messages.is_empty() && transcript_path.is_file() {
+        messages = parse_markdown_transcript(&transcript_path);
+    }
+
+    let title = if !record.original_title.trim().is_empty() {
+        record.original_title
+    } else if !record.title.trim().is_empty() {
+        record.title
+    } else {
+        parsed_title.unwrap_or_else(|| "(untitled)".to_string())
+    };
+
+    let cwd = record.cwd.or(parsed_cwd);
+    let updated_at = record
+        .updated_at
+        .as_deref()
+        .and_then(parse_ts)
+        .or(parsed_ts)
+        .or_else(|| file_mtime(&raw_path))
+        .or_else(|| file_mtime(&transcript_path));
+
+    let session_path = if raw_path.is_file() {
+        raw_path
+    } else {
+        transcript_path.clone()
+    };
+
+    Some(
+        Session::new(
+            record.id,
+            record.tool,
+            title,
+            cwd,
+            updated_at,
+            session_path,
+            messages,
+        )
+        .with_imported_transcript(Some(transcript_path)),
+    )
+}
+
+fn parse_markdown_transcript(path: &Path) -> Vec<PreviewMessage> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut messages = Vec::new();
+    let mut current_role: Option<bool> = None;
+    let mut buf = String::new();
+
+    for line in content.lines() {
+        if line == "## User" || line == "## Assistant" {
+            if let Some(is_user) = current_role.take() {
+                let text = buf.trim().to_string();
+                if !text.is_empty() {
+                    messages.push(PreviewMessage { is_user, text });
+                }
+            }
+            buf.clear();
+            current_role = Some(line == "## User");
+            continue;
+        }
+        if current_role.is_some() {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+        }
+    }
+    if let Some(is_user) = current_role {
+        let text = buf.trim().to_string();
+        if !text.is_empty() {
+            messages.push(PreviewMessage { is_user, text });
+        }
+    }
+    messages
 }
 
 fn str_field(val: &Value, key: &str) -> Option<String> {

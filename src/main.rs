@@ -3,13 +3,17 @@ mod meta;
 mod model;
 mod resume;
 mod search;
+mod transfer;
 mod tui;
+
+use std::path::PathBuf;
 
 use clap::Parser;
 
 use crate::meta::{MetaStore, Settings};
-use crate::model::Tool;
+use crate::model::{Session, Tool};
 use crate::search::Filters;
+use crate::transfer::ImportMode;
 use crate::tui::RunOptions;
 
 /// Local session finder & organizer for coding agents.
@@ -34,6 +38,22 @@ struct Cli {
     /// Maximum results in --list mode
     #[arg(short = 'n', long, default_value_t = 25)]
     limit: usize,
+
+    /// Export matching sessions to a portable .zip archive
+    #[arg(long, value_name = "ZIP", conflicts_with = "import")]
+    export: Option<PathBuf>,
+
+    /// Import sessions from a thrdr .zip archive
+    #[arg(long, value_name = "ZIP", conflicts_with = "export")]
+    import: Option<PathBuf>,
+
+    /// With --import, store all sessions in thrdr's archive directory instead of harness dirs
+    #[arg(long, requires = "import")]
+    archive: bool,
+
+    /// With --import, remap project folder path for Claude/omp native restore
+    #[arg(long, value_name = "DIR", requires = "import")]
+    remap_dir: Option<PathBuf>,
 }
 
 fn main() {
@@ -46,7 +66,7 @@ fn main() {
 
     let meta_path = MetaStore::default_path()
         .unwrap_or_else(|| home.join(".thrdr").join("meta.json"));
-    let meta = MetaStore::load(&meta_path);
+    let mut meta = MetaStore::load(&meta_path);
 
     let settings_path = Settings::default_path()
         .unwrap_or_else(|| home.join(".thrdr").join("config.json"));
@@ -55,6 +75,72 @@ fn main() {
     let query = cli.query.join(" ");
     let initial_tool = cli.tool.or(settings.default_tool);
     let initial_tag = cli.tag.as_deref().and_then(meta::normalize_tag);
+
+    if let Some(export_zip) = cli.export {
+        let mut sessions = discover::load_all(&home, cli.tool, settings.show_subagents);
+        meta.apply_to_sessions(&mut sessions);
+        let filters = Filters {
+            tool: cli.tool,
+            tag: initial_tag,
+            include_subagents: settings.show_subagents,
+            ..Filters::default()
+        };
+        let hits = search::search(&sessions, &query, &filters);
+        let matched: Vec<&Session> = hits.iter().map(|h| &sessions[h.index]).collect();
+        if matched.is_empty() {
+            eprintln!("thrdr: no matching sessions to export");
+            std::process::exit(1);
+        }
+        let dest = transfer::expand_tilde_path(&export_zip, &home);
+        match transfer::export_sessions(&matched, &meta, &dest) {
+            Ok(summary) => {
+                let s = if summary.session_count == 1 { "" } else { "s" };
+                println!(
+                    "Exported {} session{s} to {} ({}).",
+                    summary.session_count,
+                    summary.path.display(),
+                    transfer::format_bytes(summary.bytes)
+                );
+            }
+            Err(err) => {
+                eprintln!("thrdr: export failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(import_zip) = cli.import {
+        let src = transfer::expand_tilde_path(&import_zip, &home);
+        let remap = cli
+            .remap_dir
+            .as_deref()
+            .map(|p| transfer::expand_tilde_path(p, &home));
+        let mode = if cli.archive {
+            ImportMode::ArchiveOnly
+        } else {
+            ImportMode::Native
+        };
+        match transfer::import_archive(&src, &home, &mut meta, &meta_path, mode, remap.as_deref()) {
+            Ok(summary) => {
+                let total = summary.total_imported();
+                let s = if total == 1 { "" } else { "s" };
+                println!(
+                    "Imported {total} session{s} ({} native, {} handoff, {} skipped); merged {} alias(es), {} tag(s).",
+                    summary.imported_native,
+                    summary.imported_handoff,
+                    summary.skipped_existing,
+                    summary.aliases_merged,
+                    summary.tags_merged
+                );
+            }
+            Err(err) => {
+                eprintln!("thrdr: import failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     if cli.list {
         let mut sessions = discover::load_all(&home, initial_tool, settings.show_subagents);
