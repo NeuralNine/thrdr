@@ -7,9 +7,10 @@ mod tui;
 
 use clap::Parser;
 
-use crate::meta::MetaStore;
+use crate::meta::{MetaStore, Settings};
 use crate::model::Tool;
 use crate::search::Filters;
+use crate::tui::RunOptions;
 
 /// Local session finder & organizer for coding agents.
 #[derive(Parser)]
@@ -47,14 +48,21 @@ fn main() {
         .unwrap_or_else(|| home.join(".thrdr").join("meta.json"));
     let meta = MetaStore::load(&meta_path);
 
+    let settings_path = Settings::default_path()
+        .unwrap_or_else(|| home.join(".thrdr").join("config.json"));
+    let settings = Settings::load(&settings_path);
+
     let query = cli.query.join(" ");
+    let initial_tool = cli.tool.or(settings.default_tool);
     let initial_tag = cli.tag.as_deref().and_then(meta::normalize_tag);
 
     if cli.list {
-        let mut sessions = discover::load_all(&home, cli.tool);
+        let mut sessions = discover::load_all(&home, initial_tool, settings.show_subagents);
         meta.apply_to_sessions(&mut sessions);
         let filters = Filters {
+            time_range: settings.default_time_range,
             tag: initial_tag,
+            include_subagents: settings.show_subagents,
             ..Filters::default()
         };
         let hits = search::search(&sessions, &query, &filters);
@@ -66,8 +74,12 @@ fn main() {
                 let joined: Vec<String> = s.tags.iter().map(|t| format!("#{t}")).collect();
                 format!("  [{}]", joined.join(" "))
             };
+            let prefix = match hit.tree_branch {
+                Some(b) => format!("  {b} "),
+                None => String::new(),
+            };
             println!(
-                "[{:<6}]  {}  {}  ({}){tags_suffix}",
+                "{prefix}[{:<6}]  {}  {}  ({}){tags_suffix}",
                 s.tool,
                 s.display_date(),
                 s.title,
@@ -86,11 +98,23 @@ fn main() {
         return;
     }
 
-    // Load all tools in TUI mode so Tab can cycle filters live; pass cli.tool as initial filter.
-    let mut sessions = discover::load_all(&home, None);
+    // Load all tools in TUI mode so Tab can cycle filters live; pass initial_tool as initial filter.
+    let mut sessions = discover::load_all(&home, None, settings.show_subagents);
     meta.apply_to_sessions(&mut sessions);
 
-    match tui::run(sessions, home, query, cli.tool, initial_tag, meta, meta_path) {
+    let opts = RunOptions {
+        sessions,
+        home,
+        initial_query: query,
+        initial_tool,
+        initial_tag,
+        meta,
+        meta_path,
+        settings,
+        settings_path,
+    };
+
+    match tui::run(opts) {
         Ok(Some(session)) => {
             if let Err(err) = resume::resume_session(&session) {
                 eprintln!(

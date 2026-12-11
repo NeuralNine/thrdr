@@ -3,9 +3,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
 use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
 
 /// Supported coding-agent harnesses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Tool {
     Claude,
     Codex,
@@ -21,6 +23,16 @@ impl Tool {
             Some(Tool::Codex) => Some(Tool::Agy),
             Some(Tool::Agy) => Some(Tool::Omp),
             Some(Tool::Omp) => None,
+        }
+    }
+
+    pub fn prev_filter(current: Option<Tool>) -> Option<Tool> {
+        match current {
+            None => Some(Tool::Omp),
+            Some(Tool::Omp) => Some(Tool::Agy),
+            Some(Tool::Agy) => Some(Tool::Codex),
+            Some(Tool::Codex) => Some(Tool::Claude),
+            Some(Tool::Claude) => None,
         }
     }
 }
@@ -50,6 +62,7 @@ pub struct PreviewMessage {
 pub struct Session {
     pub id: String,
     pub id_lc: String,
+    pub parent_id: Option<String>,
     pub tool: Tool,
     pub original_title: String,
     pub title: String,
@@ -90,6 +103,7 @@ impl Session {
         Self {
             id,
             id_lc,
+            parent_id: None,
             tool,
             original_title: title.clone(),
             title,
@@ -103,6 +117,15 @@ impl Session {
             messages,
             searchable_lc,
         }
+    }
+
+    pub fn with_parent(mut self, parent_id: Option<String>) -> Self {
+        self.parent_id = parent_id;
+        self
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.parent_id.is_some()
     }
 
     /// Stable key used in `thrdr`'s local metadata store.

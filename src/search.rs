@@ -1,9 +1,13 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::model::{PreviewMessage, Session, Tool};
 
 /// Time window filter for sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TimeRange {
     #[default]
     All,
@@ -31,6 +35,15 @@ impl TimeRange {
         }
     }
 
+    pub fn prev(self) -> Self {
+        match self {
+            TimeRange::All => TimeRange::Month,
+            TimeRange::Month => TimeRange::Week,
+            TimeRange::Week => TimeRange::Day,
+            TimeRange::Day => TimeRange::All,
+        }
+    }
+
     pub fn cutoff(self) -> Option<DateTime<Utc>> {
         let now = Utc::now();
         match self {
@@ -49,6 +62,7 @@ pub struct Filters {
     pub time_range: TimeRange,
     pub cwd: Option<String>,
     pub tag: Option<String>,
+    pub include_subagents: bool,
 }
 
 impl Filters {
@@ -81,6 +95,7 @@ pub struct SearchHit {
     pub score: u32,
     pub snippet: Option<String>,
     pub match_loc: Option<MatchLoc>,
+    pub tree_branch: Option<char>,
 }
 
 /// Filter and rank sessions using pre-lowercased fields (zero per-keystroke body lowercasing).
@@ -91,6 +106,9 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
 
     let mut hits = Vec::new();
     for (index, session) in sessions.iter().enumerate() {
+        if !filters.include_subagents && session.is_subagent() {
+            continue;
+        }
         if let Some(tool) = filters.tool
             && session.tool != tool
         {
@@ -118,6 +136,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
                 score: 0,
                 snippet: None,
                 match_loc: None,
+                tree_branch: None,
             });
             continue;
         }
@@ -215,6 +234,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
                 score,
                 snippet,
                 match_loc,
+                tree_branch: None,
             });
         }
     }
@@ -224,7 +244,55 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             .cmp(&a.score)
             .then_with(|| sessions[b.index].updated_at.cmp(&sessions[a.index].updated_at))
     });
-    hits
+    nest_subagent_hits(sessions, hits)
+}
+
+/// Group subagent hits directly underneath their matching parent session.
+fn nest_subagent_hits(sessions: &[Session], hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    if !hits.iter().any(|h| sessions[h.index].is_subagent()) {
+        return hits;
+    }
+
+    let parents_present: HashSet<(Tool, &str)> = hits
+        .iter()
+        .filter_map(|h| {
+            let s = &sessions[h.index];
+            (!s.is_subagent()).then_some((s.tool, s.id.as_str()))
+        })
+        .collect();
+
+    let mut children_by_parent: HashMap<(Tool, String), Vec<SearchHit>> = HashMap::new();
+    let mut top_level = Vec::with_capacity(hits.len());
+
+    for hit in hits {
+        let s = &sessions[hit.index];
+        if let Some(pid) = &s.parent_id
+            && parents_present.contains(&(s.tool, pid.as_str()))
+        {
+            children_by_parent
+                .entry((s.tool, pid.clone()))
+                .or_default()
+                .push(hit);
+            continue;
+        }
+        top_level.push(hit);
+    }
+
+    let total = top_level.len() + children_by_parent.values().map(Vec::len).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    for hit in top_level {
+        let s = &sessions[hit.index];
+        let key = (s.tool, s.id.clone());
+        out.push(hit);
+        if let Some(children) = children_by_parent.remove(&key) {
+            let len = children.len();
+            for (i, mut child) in children.into_iter().enumerate() {
+                child.tree_branch = Some(if i + 1 == len { '└' } else { '├' });
+                out.push(child);
+            }
+        }
+    }
+    out
 }
 
 /// Tight ordered-character fuzzy match.
@@ -429,5 +497,29 @@ mod tests {
                 line_idx: 1
             })
         );
+    }
+
+    #[test]
+    fn nests_subagents_under_parent_thread() {
+        let parent = sample_session("p1", "Main thread", "");
+        let child1 = sample_session("c1", "First task", "").with_parent(Some("p1".to_string()));
+        let child2 = sample_session("c2", "Second task", "").with_parent(Some("p1".to_string()));
+        let other = sample_session("p2", "Other thread", "");
+
+        let sessions = vec![child1, parent, other, child2];
+        let hidden = search(&sessions, "", &Filters::default());
+        assert_eq!(hidden.len(), 2);
+
+        let filters = Filters {
+            include_subagents: true,
+            ..Filters::default()
+        };
+        let hits = search(&sessions, "", &filters);
+        let ids: Vec<&str> = hits.iter().map(|h| sessions[h.index].id.as_str()).collect();
+        assert_eq!(ids, vec!["p1", "c1", "c2", "p2"]);
+        assert_eq!(hits[0].tree_branch, None);
+        assert_eq!(hits[1].tree_branch, Some('├'));
+        assert_eq!(hits[2].tree_branch, Some('└'));
+        assert_eq!(hits[3].tree_branch, None);
     }
 }

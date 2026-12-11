@@ -6,7 +6,63 @@ use std::path::{Path, PathBuf};
 use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 
-use crate::model::Session;
+use crate::model::{Session, Tool};
+use crate::search::TimeRange;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent user preferences stored in `~/.config/thrdr/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub show_subagents: bool,
+    #[serde(default)]
+    pub default_tool: Option<Tool>,
+    #[serde(default)]
+    pub default_time_range: TimeRange,
+    #[serde(default = "default_true")]
+    pub show_resume_cmd: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            show_subagents: false,
+            default_tool: None,
+            default_time_range: TimeRange::All,
+            show_resume_cmd: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Default config path: `~/.config/thrdr/config.json` (or platform config dir).
+    pub fn default_path() -> Option<PathBuf> {
+        dirs::config_dir()
+            .or_else(dirs::home_dir)
+            .map(|base| base.join("thrdr").join("config.json"))
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::other(format!("serialize settings: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)
+    }
+}
 
 /// Curated ANSI tag colors so tags look crisp and adapt to any terminal theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

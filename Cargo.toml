@@ -13,6 +13,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
 
-# Compile dependencies with full optimizations so `cargo run` stays snappy.
+# Keep `cargo run` snappy when scanning gigabytes of local session logs.
+[profile.dev]
+opt-level = 2
+
 [profile.dev.package."*"]
 opt-level = 3

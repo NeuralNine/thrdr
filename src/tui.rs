@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -17,10 +19,26 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 
-use crate::meta::{MetaStore, TagColor, normalize_tag};
+use crate::discover;
+use crate::meta::{MetaStore, Settings, TagColor, normalize_tag};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume;
 use crate::search::{self, Filters, MatchLoc, SearchHit};
+
+/// Configuration passed into `tui::run`.
+pub struct RunOptions {
+    pub sessions: Vec<Session>,
+    pub home: PathBuf,
+    pub initial_query: String,
+    pub initial_tool: Option<Tool>,
+    pub initial_tag: Option<String>,
+    pub meta: MetaStore,
+    pub meta_path: PathBuf,
+    pub settings: Settings,
+    pub settings_path: PathBuf,
+}
+
+const SETTINGS_COUNT: usize = 4;
 
 // Semantic ANSI palette so thrdr automatically inherits the user's terminal color scheme
 // (One Dark, Catppuccin, Gruvbox, Nord, etc.), with subtle grayscale surfaces.
@@ -46,6 +64,7 @@ enum Focus {
     PreviewSearch,
     RenameModal,
     TagModal,
+    SettingsModal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,9 +350,14 @@ fn wrap_text(line: &str, width: usize) -> Vec<String> {
 
 struct App {
     sessions: Vec<Session>,
+    subagents_loaded: bool,
+    subagent_rx: Option<Receiver<Vec<Session>>>,
     home: PathBuf,
     meta: MetaStore,
     meta_path: PathBuf,
+    settings: Settings,
+    settings_path: PathBuf,
+    settings_selected: usize,
     query: String,
     filters: Filters,
     hits: Vec<SearchHit>,
@@ -357,29 +381,29 @@ struct App {
 }
 
 impl App {
-    fn new(
-        sessions: Vec<Session>,
-        home: PathBuf,
-        initial_query: String,
-        tool: Option<Tool>,
-        initial_tag: Option<String>,
-        meta: MetaStore,
-        meta_path: PathBuf,
-    ) -> Self {
-        let folders = build_folder_list(&sessions);
+    fn new(opts: RunOptions) -> Self {
+        let include_subagents = opts.settings.show_subagents;
+        let folders = build_folder_list(&opts.sessions, include_subagents);
         let filters = Filters {
-            tool,
-            tag: initial_tag,
+            tool: opts.initial_tool,
+            time_range: opts.settings.default_time_range,
+            tag: opts.initial_tag,
+            include_subagents,
             ..Filters::default()
         };
-        let new_tag_color = TagColor::ALL[meta.tags.len() % TagColor::ALL.len()];
+        let new_tag_color = TagColor::ALL[opts.meta.tags.len() % TagColor::ALL.len()];
 
         let mut app = Self {
-            sessions,
-            home,
-            meta,
-            meta_path,
-            query: initial_query,
+            sessions: opts.sessions,
+            subagents_loaded: include_subagents,
+            subagent_rx: None,
+            home: opts.home,
+            meta: opts.meta,
+            meta_path: opts.meta_path,
+            settings: opts.settings,
+            settings_path: opts.settings_path,
+            settings_selected: 0,
+            query: opts.initial_query,
             filters,
             hits: Vec::new(),
             selected: 0,
@@ -428,6 +452,126 @@ impl App {
 
     fn save_meta(&self) {
         let _ = self.meta.save(&self.meta_path);
+    }
+
+    fn save_settings(&self) {
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    fn visible_total_sessions(&self) -> usize {
+        if self.filters.include_subagents {
+            self.sessions.len()
+        } else {
+            self.sessions.iter().filter(|s| !s.is_subagent()).count()
+        }
+    }
+
+    fn toggle_subagents(&mut self) {
+        let keep_key = self
+            .selected_session_idx()
+            .map(|i| self.sessions[i].storage_key());
+        self.settings.show_subagents = !self.settings.show_subagents;
+        self.filters.include_subagents = self.settings.show_subagents;
+        self.save_settings();
+
+        if self.settings.show_subagents && !self.subagents_loaded && self.subagent_rx.is_none() {
+            // Load subagents on a background thread so the TUI never freezes.
+            let home = self.home.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let extra = discover::load_subagents(&home);
+                let _ = tx.send(extra);
+            });
+            self.subagent_rx = Some(rx);
+            return;
+        }
+
+        self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+        self.hits = search::search(&self.sessions, &self.query, &self.filters);
+        self.selected = keep_key
+            .and_then(|k| {
+                self.hits
+                    .iter()
+                    .position(|h| self.sessions[h.index].storage_key() == k)
+            })
+            .unwrap_or(0);
+        self.list_scroll = self.list_scroll.min(self.selected);
+        self.needs_scroll_to_match = true;
+    }
+
+    fn poll_background(&mut self) {
+        let Some(rx) = &self.subagent_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(mut extra) => {
+                self.subagent_rx = None;
+                let keep_key = self
+                    .selected_session_idx()
+                    .map(|i| self.sessions[i].storage_key());
+                self.meta.apply_to_sessions(&mut extra);
+                self.sessions.extend(extra);
+                self.sessions
+                    .sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                self.subagents_loaded = true;
+                self.wrapped_preview = None;
+                self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+                self.hits = search::search(&self.sessions, &self.query, &self.filters);
+                self.selected = keep_key
+                    .and_then(|k| {
+                        self.hits
+                            .iter()
+                            .position(|h| self.sessions[h.index].storage_key() == k)
+                    })
+                    .unwrap_or(0);
+                self.list_scroll = self.list_scroll.min(self.selected);
+                self.needs_scroll_to_match = true;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.subagent_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn open_settings_modal(&mut self) {
+        self.focus = Focus::SettingsModal;
+    }
+
+    fn move_settings_selection(&mut self, delta: isize) {
+        let max = (SETTINGS_COUNT - 1) as isize;
+        self.settings_selected = (self.settings_selected as isize + delta).clamp(0, max) as usize;
+    }
+
+    fn step_selected_setting(&mut self, delta: isize) {
+        match self.settings_selected {
+            0 => self.toggle_subagents(),
+            1 => {
+                self.settings.default_tool = if delta >= 0 {
+                    Tool::next_filter(self.settings.default_tool)
+                } else {
+                    Tool::prev_filter(self.settings.default_tool)
+                };
+                self.filters.tool = self.settings.default_tool;
+                self.save_settings();
+                self.refresh_hits();
+            }
+            2 => {
+                self.settings.default_time_range = if delta >= 0 {
+                    self.settings.default_time_range.next()
+                } else {
+                    self.settings.default_time_range.prev()
+                };
+                self.filters.time_range = self.settings.default_time_range;
+                self.save_settings();
+                self.refresh_hits();
+            }
+            3 => {
+                self.settings.show_resume_cmd = !self.settings.show_resume_cmd;
+                self.save_settings();
+            }
+            _ => {}
+        }
     }
 
     fn refresh_hits(&mut self) {
@@ -639,9 +783,14 @@ impl App {
     }
 }
 
-fn build_folder_list(sessions: &[Session]) -> Vec<(Option<String>, usize)> {
+fn build_folder_list(sessions: &[Session], include_subagents: bool) -> Vec<(Option<String>, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut total = 0usize;
     for s in sessions {
+        if !include_subagents && s.is_subagent() {
+            continue;
+        }
+        total += 1;
         if let Some(cwd) = &s.cwd {
             *counts.entry(cwd.clone()).or_insert(0) += 1;
         }
@@ -651,35 +800,19 @@ fn build_folder_list(sessions: &[Session]) -> Vec<(Option<String>, usize)> {
         .map(|(k, v)| (Some(k), v))
         .collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    items.insert(0, (None, sessions.len()));
+    items.insert(0, (None, total));
     items
 }
 
 /// Launch the interactive TUI. Returns `Some(session)` if the user pressed Enter to resume.
-pub fn run(
-    sessions: Vec<Session>,
-    home: PathBuf,
-    initial_query: String,
-    tool: Option<Tool>,
-    initial_tag: Option<String>,
-    meta: MetaStore,
-    meta_path: PathBuf,
-) -> io::Result<Option<Session>> {
+pub fn run(opts: RunOptions) -> io::Result<Option<Session>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(
-        sessions,
-        home,
-        initial_query,
-        tool,
-        initial_tag,
-        meta,
-        meta_path,
-    );
+    let mut app = App::new(opts);
     let result = event_loop(&mut terminal, &mut app);
 
     let _ = disable_raw_mode();
@@ -694,7 +827,12 @@ fn event_loop(
     app: &mut App,
 ) -> io::Result<Option<Session>> {
     loop {
+        app.poll_background();
         terminal.draw(|frame| render(frame, app))?;
+
+        if app.subagent_rx.is_some() && !event::poll(Duration::from_millis(40))? {
+            continue;
+        }
 
         let Event::Key(key) = event::read()? else {
             continue;
@@ -727,6 +865,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
         }
         Focus::TagModal => {
             handle_tag_key(app, key, ctrl, alt);
+            return None;
+        }
+        Focus::SettingsModal => {
+            handle_settings_key(app, key, ctrl, alt);
             return None;
         }
         _ => {}
@@ -788,7 +930,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     }
 
     match app.focus {
-        Focus::RenameModal | Focus::TagModal => {}
+        Focus::RenameModal | Focus::TagModal | Focus::SettingsModal => {}
         Focus::PreviewSearch => match key.code {
             KeyCode::Esc => {
                 app.preview_query.clear();
@@ -831,6 +973,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
             KeyCode::Char('n' | 'j') if ctrl => app.move_session(1),
             KeyCode::Char('r') if ctrl => app.open_rename_modal(),
             KeyCode::Char('g') if ctrl => app.open_tag_modal(),
+            KeyCode::Char('o') if ctrl => app.open_settings_modal(),
             KeyCode::Char('w') if ctrl => {
                 app.query.clear();
                 app.refresh_hits();
@@ -866,6 +1009,26 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     }
 
     None
+}
+
+fn handle_settings_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => app.focus = Focus::Sessions,
+        KeyCode::Char('q') if !ctrl && !alt => app.focus = Focus::Sessions,
+        KeyCode::Char('o') if ctrl => app.focus = Focus::Sessions,
+        KeyCode::Up => app.move_settings_selection(-1),
+        KeyCode::Down => app.move_settings_selection(1),
+        KeyCode::Char('k') if !alt => app.move_settings_selection(-1),
+        KeyCode::Char('j') if !alt => app.move_settings_selection(1),
+        KeyCode::Char('p') if ctrl => app.move_settings_selection(-1),
+        KeyCode::Char('n') if ctrl => app.move_settings_selection(1),
+        KeyCode::Left => app.step_selected_setting(-1),
+        KeyCode::Char('h') if !alt => app.step_selected_setting(-1),
+        KeyCode::Right | KeyCode::Enter => app.step_selected_setting(1),
+        KeyCode::Char('l') if !alt => app.step_selected_setting(1),
+        KeyCode::Char(' ') if !ctrl && !alt => app.step_selected_setting(1),
+        _ => {}
+    }
 }
 
 fn handle_rename_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
@@ -1039,6 +1202,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     match app.focus {
         Focus::RenameModal => render_rename_modal(frame, app),
         Focus::TagModal => render_tag_modal(frame, app),
+        Focus::SettingsModal => render_settings_modal(frame, app),
         _ => {}
     }
 }
@@ -1062,7 +1226,7 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("{}/{} ", app.hits.len(), app.sessions.len()),
+            format!("{}/{} ", app.hits.len(), app.visible_total_sessions()),
             Style::default().fg(COL_DIM),
         ),
     ]);
@@ -1259,36 +1423,61 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
             Span::raw(" ")
         };
 
-        // Line 1: marker + tool dot + truncated title + right-aligned relative date
+        // Line 1: marker + optional tree branch + tool dot + truncated title + relative date
         let rel_date = s.relative_date();
         let date_w = display_width(&rel_date);
-        let prefix_w = 4; // "▎ ● "
+        let branch_style = apply_bg(Style::default().fg(COL_BORDER), bg);
+
+        let (prefix_w, mut line1) = if let Some(branch) = hit.tree_branch {
+            (
+                7, // "▎  ├ ● "
+                vec![
+                    marker.clone(),
+                    Span::styled(format!("  {branch} "), branch_style),
+                    Span::styled("● ", dot),
+                ],
+            )
+        } else {
+            (
+                4, // "▎ ● "
+                vec![marker.clone(), Span::styled(" ● ", dot)],
+            )
+        };
         let title_budget = inner_w.saturating_sub(prefix_w + date_w + 2);
         let title_text = truncate_width(&s.title, title_budget);
         let title_w = display_width(&title_text);
         let right_pad = inner_w.saturating_sub(prefix_w + title_w + date_w);
 
-        let mut line1 = vec![
-            marker.clone(),
-            Span::styled(" ● ", dot),
-        ];
         line1.extend(highlight_spans(&title_text, &phrase, &terms, base, true));
         if right_pad > 0 {
             line1.push(Span::styled(" ".repeat(right_pad), dim));
         }
         line1.push(Span::styled(rel_date, dim));
 
-        // Line 2: marker + indent + tool name + separator + snippet or compact project folder
+        // Line 2: marker + indent + optional sub badge + tool name + separator + snippet or folder/tags
         let tool_name = s.tool.to_string();
-        let sub_prefix_w = 4 + display_width(&tool_name) + 3; // "▎   claude · "
-        let sub_budget = inner_w.saturating_sub(sub_prefix_w);
+        let tool_w = display_width(&tool_name);
+        let mut line2 = vec![marker];
+        let mut sub_prefix_w = 1;
 
-        let mut line2 = vec![
-            marker,
-            Span::styled("   ", dim),
-            Span::styled(tool_name, dot),
-            Span::styled(" · ", dim),
-        ];
+        if let Some(branch) = hit.tree_branch {
+            let cont = if branch == '├' { '│' } else { ' ' };
+            line2.push(Span::styled(format!("  {cont}   "), branch_style));
+            sub_prefix_w += 6;
+        } else {
+            line2.push(Span::styled("   ", dim));
+            sub_prefix_w += 3;
+        }
+
+        if s.is_subagent() {
+            line2.push(Span::styled("sub · ", dim));
+            sub_prefix_w += 6;
+        }
+
+        line2.push(Span::styled(tool_name, dot));
+        line2.push(Span::styled(" · ", dim));
+        sub_prefix_w += tool_w + 3;
+        let sub_budget = inner_w.saturating_sub(sub_prefix_w);
 
         let used_sub_w = if let Some(snippet) = &hit.snippet {
             let trimmed_snip = truncate_width(snippet, sub_budget.saturating_sub(2));
@@ -1429,7 +1618,8 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         .add_modifier(Modifier::BOLD);
 
     let has_tags = !app.sessions[idx].tags.is_empty();
-    let header_height = if has_tags { 5 } else { 4 };
+    let show_cmd = app.settings.show_resume_cmd;
+    let header_height = 3 + u16::from(show_cmd) + u16::from(has_tags);
 
     let (header_area, search_bar_area, body_area) = if show_in_session_bar {
         let sections = Layout::default()
@@ -1485,18 +1675,15 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     header_line2.push(Span::styled("  ·  ", dim));
     header_line2.push(Span::styled(date_str, dim));
 
-    // Header Line 3: Resume command
-    let cmd_preview = truncate_chars(&resume::command_preview(s), inner_w.saturating_sub(4));
-    let header_line3 = vec![
-        Span::styled("cmd ", dim),
-        Span::styled(cmd_preview, Style::default().fg(tool_color(s.tool))),
-    ];
+    let mut header_lines = vec![Line::from(header_line1), Line::from(header_line2)];
 
-    let mut header_lines = vec![
-        Line::from(header_line1),
-        Line::from(header_line2),
-        Line::from(header_line3),
-    ];
+    if show_cmd {
+        let cmd_preview = truncate_chars(&resume::command_preview(s), inner_w.saturating_sub(4));
+        header_lines.push(Line::from(vec![
+            Span::styled("cmd ", dim),
+            Span::styled(cmd_preview, Style::default().fg(tool_color(s.tool))),
+        ]));
+    }
 
     if has_tags {
         let mut tag_line = vec![Span::styled("tag ", dim)];
@@ -1727,15 +1914,16 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let pairs: &[(&str, &str)] = match app.focus {
         Focus::Sessions => &[
-            ("↑↓/^jk", "move"),
+            ("↑↓", "move"),
             ("⏎", "resume"),
             ("Tab", "tool"),
             ("⇧Tab", "tag"),
-            ("^T", "time"),
             ("^F", "dirs"),
             ("^R", "rename"),
             ("^G", "tags"),
             ("^/", "find"),
+            ("^O", "settings"),
+            ("^T", "time"),
             ("Alt+jk", "scroll"),
             ("Esc", "quit"),
         ],
@@ -1751,11 +1939,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("Alt+jk", "scroll"),
             ("Esc", "back"),
         ],
-        Focus::RenameModal => &[
-            ("⏎", "save"),
-            ("^W", "reset"),
-            ("Esc", "cancel"),
-        ],
+        Focus::RenameModal => &[("⏎", "save"), ("^W", "reset"), ("Esc", "cancel")],
         Focus::TagModal => &[
             ("↑↓", "select"),
             ("⏎/Space", "toggle"),
@@ -1763,11 +1947,171 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("^D", "delete"),
             ("Esc", "done"),
         ],
+        Focus::SettingsModal => &[
+            ("↑↓", "select"),
+            ("⏎/←→", "toggle"),
+            ("Esc", "done"),
+        ],
     };
 
+    let max_w = area.width as usize;
     let mut spans = vec![Span::raw(" ")];
-    spans.extend(hint_spans(pairs));
+    let mut used = 1usize;
+    for (i, (key, desc)) in pairs.iter().enumerate() {
+        let sep_w = if i > 0 { 2 } else { 0 };
+        let item_w = display_width(key) + 1 + display_width(desc);
+        if used + sep_w + item_w > max_w {
+            break;
+        }
+        if i > 0 {
+            spans.push(Span::raw("  "));
+            used += 2;
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(COL_DIM)));
+        used += item_w;
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_settings_modal(frame: &mut Frame, app: &App) {
+    let width = frame.area().width.saturating_sub(4).clamp(36, 54);
+    let height = (SETTINGS_COUNT + 4) as u16;
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![Span::styled(
+        " Settings ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let tool_val = app
+        .settings
+        .default_tool
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "all".to_string());
+    let tool_active = app.settings.default_tool.is_some();
+
+    let time_val = app.settings.default_time_range.label().to_string();
+    let time_active = app.settings.default_time_range != search::TimeRange::All;
+
+    let (sub_val, sub_style) = if app.subagent_rx.is_some() && app.settings.show_subagents {
+        (
+            "loading…".to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if app.settings.show_subagents {
+        (
+            "on".to_string(),
+            Style::default()
+                .fg(COL_ASSISTANT)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("off".to_string(), Style::default().fg(COL_DIM))
+    };
+
+    let rows: [(&str, String, Style); SETTINGS_COUNT] = [
+        ("Show subagents", sub_val, sub_style),
+        (
+            "Default tool",
+            tool_val,
+            if tool_active {
+                Style::default()
+                    .fg(app.settings.default_tool.map(tool_color).unwrap_or(COL_ACCENT))
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_DIM)
+            },
+        ),
+        (
+            "Default time range",
+            time_val,
+            if time_active {
+                Style::default()
+                    .fg(COL_ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_DIM)
+            },
+        ),
+        (
+            "Show resume command",
+            if app.settings.show_resume_cmd {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            },
+            if app.settings.show_resume_cmd {
+                Style::default()
+                    .fg(COL_ASSISTANT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_DIM)
+            },
+        ),
+    ];
+
+    let mut lines = Vec::with_capacity(SETTINGS_COUNT + 2);
+    for (idx, (label, value, val_style)) in rows.into_iter().enumerate() {
+        let is_sel = idx == app.settings_selected;
+        let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+        let marker = if is_sel {
+            Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+        } else {
+            Span::raw(" ")
+        };
+        let label_style = apply_bg(
+            if is_sel {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_MUTED)
+            },
+            bg,
+        );
+        let fill_style = apply_bg(Style::default(), bg);
+        let value_text = format!(" {value} ");
+        let label_w = display_width(label);
+        let val_w = display_width(&value_text);
+        let gap = inner_w.saturating_sub(2 + label_w + val_w);
+
+        let mut spans = vec![
+            marker,
+            Span::styled(" ", fill_style),
+            Span::styled(label, label_style),
+        ];
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), fill_style));
+        }
+        spans.push(Span::styled(value_text, apply_bg(val_style, bg)));
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    )));
+    lines.push(Line::from(hint_spans(&[
+        ("↑↓", "select"),
+        ("⏎/←→", "toggle"),
+        ("Esc", "done"),
+    ])));
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_rename_modal(frame: &mut Frame, app: &App) {
@@ -2443,15 +2787,21 @@ mod tests {
             "thrdr-test-meta-{}-{test_id}.json",
             std::process::id()
         ));
-        App::new(
-            vec![s],
-            PathBuf::from("/tmp"),
-            String::new(),
-            None,
-            None,
-            MetaStore::default(),
+        let settings_path = std::env::temp_dir().join(format!(
+            "thrdr-test-cfg-{}-{test_id}.json",
+            std::process::id()
+        ));
+        App::new(RunOptions {
+            sessions: vec![s],
+            home: PathBuf::from("/tmp"),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            meta: MetaStore::default(),
             meta_path,
-        )
+            settings: Settings::default(),
+            settings_path,
+        })
     }
 
     #[test]
@@ -2527,5 +2877,34 @@ mod tests {
         assert_eq!(app.filters.tag.as_deref(), Some("backend"));
         assert_eq!(app.hits.len(), 1);
         let _ = std::fs::remove_file(&app.meta_path);
+    }
+
+    #[test]
+    fn settings_modal_toggles_and_persists() {
+        let mut app = sample_app("Main", "settings");
+        let _ = std::fs::remove_file(&app.settings_path);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::SettingsModal);
+
+        // Move to Default tool (index 1) and cycle right -> Claude
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.settings.default_tool, Some(Tool::Claude));
+        assert_eq!(app.filters.tool, Some(Tool::Claude));
+
+        // Move to Show resume command (index 3) and toggle off
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.settings.show_resume_cmd);
+
+        let loaded = Settings::load(&app.settings_path);
+        assert_eq!(loaded.default_tool, Some(Tool::Claude));
+        assert!(!loaded.show_resume_cmd);
+
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+        let _ = std::fs::remove_file(&app.settings_path);
     }
 }

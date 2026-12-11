@@ -7,7 +7,10 @@ use crate::model::{Session, Tool};
 /// Human-readable resume command shown in the preview header.
 pub fn command_preview(session: &Session) -> String {
     match session.tool {
-        Tool::Claude => format!("claude --resume {}", session.id),
+        Tool::Claude => {
+            let target = session.parent_id.as_deref().unwrap_or(&session.id);
+            format!("claude --resume {target}")
+        }
         Tool::Codex => format!("codex resume {}", session.id),
         Tool::Agy => format!("agy --resume {}", session.id),
         Tool::Omp => format!("omp --resume={}", session.id),
@@ -18,8 +21,9 @@ pub fn command_preview(session: &Session) -> String {
 pub fn resume_session(session: &Session) -> io::Result<()> {
     let mut cmd = match session.tool {
         Tool::Claude => {
+            let target = session.parent_id.as_deref().unwrap_or(&session.id);
             let mut c = Command::new("claude");
-            c.args(["--resume", &session.id]);
+            c.args(["--resume", target]);
             c
         }
         Tool::Codex => {

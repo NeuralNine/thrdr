@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -10,17 +11,17 @@ use walkdir::WalkDir;
 use crate::model::{PreviewMessage, Session, Tool};
 
 /// Discover all sessions across every supported tool, sorted newest-first.
-pub fn load_all(home: &Path, filter: Option<Tool>) -> Vec<Session> {
+pub fn load_all(home: &Path, filter: Option<Tool>, include_subagents: bool) -> Vec<Session> {
     let mut sessions = Vec::new();
 
     if filter.is_none() || filter == Some(Tool::Claude) {
-        sessions.extend(load_claude(home));
+        sessions.extend(load_claude(home, include_subagents));
     }
     if filter.is_none() || filter == Some(Tool::Codex) {
         sessions.extend(load_codex(home));
     }
     if filter.is_none() || filter == Some(Tool::Agy) {
-        sessions.extend(load_agy(home));
+        sessions.extend(load_agy(home, include_subagents));
     }
     if filter.is_none() || filter == Some(Tool::Omp) {
         sessions.extend(load_omp(home));
@@ -30,17 +31,78 @@ pub fn load_all(home: &Path, filter: Option<Tool>) -> Vec<Session> {
     sessions
 }
 
-fn load_claude(home: &Path) -> Vec<Session> {
+/// Discover only subagent sessions across supported tools (used for lazy toggle in TUI).
+pub fn load_subagents(home: &Path) -> Vec<Session> {
+    let mut sessions = load_claude_subagents(home);
+    sessions.extend(load_agy_subagents(home));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+    sessions
+}
+
+fn parse_parallel<T: Send + Sync, F>(items: Vec<T>, parse_fn: F) -> Vec<Session>
+where
+    F: Fn(&T) -> Option<Session> + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().filter_map(parse_fn).collect();
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let items = &items;
+                let next_idx = &next_idx;
+                let f = &parse_fn;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= items.len() {
+                            break;
+                        }
+                        if let Some(session) = f(&items[i]) {
+                            local.push(session);
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
+        }
+        out
+    })
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn load_claude(home: &Path, include_subagents: bool) -> Vec<Session> {
     let base = home.join(".claude").join("projects");
     if !base.is_dir() {
         return Vec::new();
     }
 
-    let mut sessions = Vec::new();
-    // Depth 2 matches ~/.claude/projects/<project>/<session>.jsonl and skips subagents/.
+    let mut files: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let max_depth = if include_subagents { 4 } else { 2 };
+    // Depth 2: ~/.claude/projects/<project>/<session>.jsonl
+    // Depth 4: ~/.claude/projects/<project>/<parent_id>/subagents/<agent>.jsonl
     for entry in WalkDir::new(&base)
         .min_depth(2)
-        .max_depth(2)
+        .max_depth(max_depth)
         .into_iter()
         .flatten()
     {
@@ -48,18 +110,85 @@ fn load_claude(home: &Path) -> Vec<Session> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        if let Some(session) = parse_claude_file(path) {
-            sessions.push(session);
+        let depth = entry.depth();
+        if depth == 2 {
+            files.push((path.to_path_buf(), None));
+        } else if depth == 4
+            && include_subagents
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("subagents")
+        {
+            let parent_id = path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            files.push((path.to_path_buf(), parent_id));
         }
     }
-    sessions
+
+    // Process largest files first so dynamic work-stealing finishes all cores together.
+    files.sort_by_key(|(p, _)| std::cmp::Reverse(file_size(p)));
+
+    parse_parallel(files, |(path, parent_id)| {
+        parse_claude_file(path, parent_id.clone())
+    })
 }
 
-fn parse_claude_file(path: &Path) -> Option<Session> {
+fn load_claude_subagents(home: &Path) -> Vec<Session> {
+    let base = home.join(".claude").join("projects");
+    if !base.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for entry in WalkDir::new(&base)
+        .min_depth(4)
+        .max_depth(4)
+        .into_iter()
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            != Some("subagents")
+        {
+            continue;
+        }
+        let parent_id = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        files.push((path.to_path_buf(), parent_id));
+    }
+
+    files.sort_by_key(|(p, _)| std::cmp::Reverse(file_size(p)));
+
+    parse_parallel(files, |(path, parent_id)| {
+        parse_claude_file(path, parent_id.clone())
+    })
+}
+
+fn has_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn parse_claude_file(path: &Path, parent_id: Option<String>) -> Option<Session> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
     let mut id: Option<String> = None;
+    let mut agent_id: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut updated_at: Option<DateTime<Utc>> = None;
     let mut custom_title: Option<String> = None;
@@ -68,7 +197,33 @@ fn parse_claude_file(path: &Path) -> Option<Session> {
     let mut slug: Option<String> = None;
     let mut messages: Vec<PreviewMessage> = Vec::new();
 
-    for line in reader.lines().map_while(Result::ok) {
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+
+        // O(1) skip for huge non-chat Claude records (`api-request`, `api-request-blob`,
+        // `progress`, `system`, `attachment`, etc.) without UTF-8 validation or JSON parsing.
+        if buf.starts_with(b"{\"type\":\"")
+            && !buf.starts_with(b"{\"type\":\"user\"")
+            && !buf.starts_with(b"{\"type\":\"assistant\"")
+            && !buf.starts_with(b"{\"type\":\"custom-title\"")
+            && !buf.starts_with(b"{\"type\":\"ai-title\"")
+        {
+            continue;
+        }
+        let head = &buf[..buf.len().min(200)];
+        if has_bytes(head, b"\"attachment\":{") {
+            continue;
+        }
+
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         if !line.contains("\"type\":\"user\"")
             && !line.contains("\"type\":\"assistant\"")
             && !line.contains("\"type\":\"custom-title\"")
@@ -76,15 +231,25 @@ fn parse_claude_file(path: &Path) -> Option<Session> {
         {
             continue;
         }
-        if line.contains("\"type\":\"tool_result\"") {
+        if line.contains("\"type\":\"tool_result\"") || line.contains("\"isMeta\":true") {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        // Skip assistant records that only contain thinking/tool_use blocks (zero displayable text).
+        if line.contains("\"role\":\"assistant\"")
+            && line.contains("\"content\":[")
+            && !line.contains("\"type\":\"text\"")
+        {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
 
         if id.is_none() {
             id = str_field(&val, "sessionId");
+        }
+        if agent_id.is_none() {
+            agent_id = str_field(&val, "agentId");
         }
         if cwd.is_none() {
             cwd = str_field(&val, "cwd");
@@ -134,15 +299,24 @@ fn parse_claude_file(path: &Path) -> Option<Session> {
         return None;
     }
 
-    Some(Session::new(
-        id.unwrap_or_else(|| file_stem(path)),
-        Tool::Claude,
-        title,
-        cwd,
-        updated_at.or_else(|| file_mtime(path)),
-        path.to_path_buf(),
-        messages,
-    ))
+    let session_id = if parent_id.is_some() {
+        agent_id.unwrap_or_else(|| file_stem(path))
+    } else {
+        id.unwrap_or_else(|| file_stem(path))
+    };
+
+    Some(
+        Session::new(
+            session_id,
+            Tool::Claude,
+            title,
+            cwd,
+            updated_at.or_else(|| file_mtime(path)),
+            path.to_path_buf(),
+            messages,
+        )
+        .with_parent(parent_id),
+    )
 }
 
 fn load_codex(home: &Path) -> Vec<Session> {
@@ -152,7 +326,7 @@ fn load_codex(home: &Path) -> Vec<Session> {
     }
 
     let titles = load_codex_title_index(&codex_dir.join("session_index.jsonl"));
-    let mut sessions = Vec::new();
+    let mut files = Vec::new();
 
     for sub in ["sessions", "archived_sessions"] {
         let dir = codex_dir.join(sub);
@@ -161,15 +335,13 @@ fn load_codex(home: &Path) -> Vec<Session> {
         }
         for entry in WalkDir::new(&dir).into_iter().flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            if let Some(session) = parse_codex_file(path, &titles) {
-                sessions.push(session);
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                files.push(path.to_path_buf());
             }
         }
     }
-    sessions
+    files.sort_by_key(|p| std::cmp::Reverse(file_size(p)));
+    parse_parallel(files, |path| parse_codex_file(path, &titles))
 }
 
 fn load_codex_title_index(path: &Path) -> HashMap<String, String> {
@@ -190,7 +362,8 @@ fn load_codex_title_index(path: &Path) -> HashMap<String, String> {
 
 fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Session> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
 
     let mut id: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -198,7 +371,17 @@ fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Ses
     let mut first_user_msg: Option<String> = None;
     let mut messages: Vec<PreviewMessage> = Vec::new();
 
-    for line in reader.lines().map_while(Result::ok) {
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let is_meta = line.contains("\"type\":\"session_meta\"");
         let is_chat = line.contains("\"type\":\"response_item\"")
             && line.contains("\"type\":\"message\"")
@@ -206,7 +389,7 @@ fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Ses
         if !is_meta && !is_chat {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
             continue;
         };
 
@@ -277,13 +460,12 @@ fn parse_codex_file(path: &Path, titles: &HashMap<String, String>) -> Option<Ses
     ))
 }
 
-fn load_agy(home: &Path) -> Vec<Session> {
-    let mut sessions = Vec::new();
+fn agy_transcript_entries(home: &Path) -> Vec<(PathBuf, PathBuf)> {
     let roots = [
         home.join(".gemini").join("antigravity-cli").join("brain"),
         home.join(".gemini").join("antigravity").join("brain"),
     ];
-
+    let mut out = Vec::new();
     for root in roots {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
@@ -297,26 +479,46 @@ fn load_agy(home: &Path) -> Vec<Session> {
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if transcript.is_file()
-                && let Some(session) = parse_agy_file(&dir, &transcript)
-            {
-                sessions.push(session);
+            if transcript.is_file() {
+                out.push((dir, transcript));
             }
         }
     }
-    sessions
+    out
 }
 
-fn parse_agy_file(dir: &Path, transcript: &Path) -> Option<Session> {
+fn load_agy(home: &Path, include_subagents: bool) -> Vec<Session> {
+    let entries = agy_transcript_entries(home);
+    parse_parallel(entries, |(dir, transcript)| {
+        parse_agy_file(dir, transcript, include_subagents)
+    })
+}
+
+fn load_agy_subagents(home: &Path) -> Vec<Session> {
+    let entries = agy_transcript_entries(home);
+    parse_parallel(entries, |(dir, transcript)| {
+        parse_agy_file(dir, transcript, true).filter(Session::is_subagent)
+    })
+}
+
+fn parse_agy_file(dir: &Path, transcript: &Path, include_subagents: bool) -> Option<Session> {
     let file = File::open(transcript).ok()?;
     let reader = BufReader::new(file);
 
     let mut updated_at: Option<DateTime<Utc>> = None;
     let mut first_user_msg: Option<String> = None;
+    let mut subagent_sender: Option<String> = None;
+    let mut subagent_prompt: Option<String> = None;
     let mut messages: Vec<PreviewMessage> = Vec::new();
 
     for line in reader.lines().map_while(Result::ok) {
-        if !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
+        let want_sys = include_subagents
+            && subagent_sender.is_none()
+            && line.contains("\"SYSTEM_MESSAGE\"");
+        if !want_sys
+            && !line.contains("\"USER_INPUT\"")
+            && !line.contains("\"PLANNER_RESPONSE\"")
+        {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(&line) else {
@@ -328,6 +530,14 @@ fn parse_agy_file(dir: &Path, transcript: &Path) -> Option<Session> {
         }
 
         match val.get("type").and_then(Value::as_str) {
+            Some("SYSTEM_MESSAGE") if want_sys => {
+                if let Some(raw) = str_field(&val, "content")
+                    && let Some((sender, prompt)) = extract_agy_subagent_info(&raw)
+                {
+                    subagent_sender = Some(sender);
+                    subagent_prompt = Some(prompt);
+                }
+            }
             Some("USER_INPUT") => {
                 if let Some(raw) = str_field(&val, "content") {
                     let text = strip_user_request_tags(&raw);
@@ -361,6 +571,42 @@ fn parse_agy_file(dir: &Path, transcript: &Path) -> Option<Session> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_stem(transcript));
 
+    // Subagent conversations have no direct USER_INPUT turns.
+    if first_user_msg.is_none() {
+        if !include_subagents {
+            return None;
+        }
+        if let Some(prompt) = subagent_prompt.as_deref().filter(|p| !p.is_empty()) {
+            messages.insert(
+                0,
+                PreviewMessage {
+                    is_user: true,
+                    text: prompt.to_string(),
+                },
+            );
+        }
+        if messages.is_empty() {
+            return None;
+        }
+        let title = subagent_prompt
+            .filter(|p| !p.is_empty())
+            .map(|s| clean_title(&s, 80))
+            .unwrap_or_else(|| "(subagent)".to_string());
+        let parent_id = Some(subagent_sender.unwrap_or_default());
+        return Some(
+            Session::new(
+                id,
+                Tool::Agy,
+                title,
+                None,
+                updated_at.or_else(|| file_mtime(transcript)),
+                transcript.to_path_buf(),
+                messages,
+            )
+            .with_parent(parent_id),
+        );
+    }
+
     let title = first_user_msg
         .map(|s| clean_title(&s, 80))
         .unwrap_or_else(|| "(untitled)".to_string());
@@ -380,13 +626,31 @@ fn parse_agy_file(dir: &Path, transcript: &Path) -> Option<Session> {
     ))
 }
 
+fn extract_agy_subagent_info(raw: &str) -> Option<(String, String)> {
+    let (_, after_sender) = raw.split_once("sender=")?;
+    let sender = after_sender.split_whitespace().next()?.trim().to_string();
+    if sender.is_empty() {
+        return None;
+    }
+    let prompt = after_sender
+        .split_once("content=")
+        .map(|(_, rest)| {
+            rest.split_once("</SYSTEM_MESSAGE>")
+                .map_or(rest, |(body, _)| body)
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default();
+    Some((sender, prompt))
+}
+
 fn load_omp(home: &Path) -> Vec<Session> {
     let base = home.join(".omp").join("agent").join("sessions");
     if !base.is_dir() {
         return Vec::new();
     }
 
-    let mut sessions = Vec::new();
+    let mut files = Vec::new();
     for entry in WalkDir::new(&base)
         .min_depth(2)
         .max_depth(2)
@@ -394,14 +658,11 @@ fn load_omp(home: &Path) -> Vec<Session> {
         .flatten()
     {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        if let Some(session) = parse_omp_file(path) {
-            sessions.push(session);
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            files.push(path.to_path_buf());
         }
     }
-    sessions
+    parse_parallel(files, |path| parse_omp_file(path))
 }
 
 fn parse_omp_file(path: &Path) -> Option<Session> {
@@ -589,6 +850,14 @@ mod tests {
     fn strips_agy_user_request_tags() {
         let raw = "<USER_REQUEST>\n  Hello world\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfoo\n</ADDITIONAL_METADATA>";
         assert_eq!(strip_user_request_tags(raw), "Hello world");
+    }
+
+    #[test]
+    fn extracts_agy_subagent_sender_and_prompt() {
+        let raw = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T02:06:15Z sender=parent-uuid-1 priority=HIGH content=Generate a logo\n</SYSTEM_MESSAGE>";
+        let (sender, prompt) = extract_agy_subagent_info(raw).unwrap();
+        assert_eq!(sender, "parent-uuid-1");
+        assert_eq!(prompt, "Generate a logo");
     }
 
     #[test]
