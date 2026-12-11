@@ -14,12 +14,15 @@
 
 ## Features
 
-- **Unified session discovery** — scans local `.jsonl` session files across multiple coding agents with zero config.
-- **Instant search &amp; highlighting** — phrase-first and fuzzy matching across titles, project folders, and full chat history, with matched text highlighted and auto-scrolled into view.
+- **Unified session discovery** — scans local `.jsonl` session files across multiple coding agents in parallel with zero config.
+- **Instant search &amp; highlighting** — phrase-first and fuzzy matching across titles, tags, project folders, and full chat history, with matched text highlighted and auto-scrolled into view.
 - **Markdown preview &amp; in-session search** — styled headings, inline code, tinted code blocks, and `Ctrl+/` search inside the selected conversation.
-- **Live filtering** — slice sessions by tool (`Tab`), time window (`Ctrl+T`), or project folder (`Ctrl+F`).
-- **Native CLI resume** — pressing `Enter` hands the terminal directly to each tool's official unmodified CLI in the session's original working directory.
-- **100% local &amp; read-only** — never touches auth/login files, never modifies agent files, and makes zero network requests.
+- **Live filtering** — slice sessions by tool (`Tab`), tag (`Shift+Tab`), time window (`Ctrl+T`), or project folder (`Ctrl+F`).
+- **Rename &amp; colored tags** — give sessions `thrdr`-only display titles (`Ctrl+R`) and custom colored tags (`Ctrl+G`) with a live swatch picker, stored locally in `~/.local/share/thrdr/meta.json`.
+- **Export &amp; import** — bundle selected or filtered sessions into standard `.zip` archives (`Ctrl+E` or `--export` / `--import`) with `manifest.json`, raw logs, and readable markdown transcripts; supports native restore (`claude`, `codex`, `omp`), `agy -i` interactive handoff, and `--archive` read-only mode.
+- **Settings &amp; subagent tree** — `Ctrl+O` settings menu (`~/.config/thrdr/config.json`) with default filters and optional tree-nested subagent threads (hidden by default).
+- **Native CLI resume** — pressing `Enter` hands the terminal directly to each tool's official unmodified CLI via `exec()` in the session's original working directory.
+- **100% local &amp; private** — never touches auth/login files, never overwrites existing session files, keeps `~/.gemini/` strictly read-only, and makes zero network requests.
 
 ## Supported Harnesses
 
@@ -35,42 +38,60 @@
 Requires a Rust toolchain ([rustup.rs](https://rustup.rs)).
 
 ```bash
+cargo install thrdr
+```
+
+Or install directly from GitHub:
+
+```bash
+cargo install --git https://github.com/NeuralNine/thrdr
+```
+
+Or build from source:
+
+```bash
 git clone https://github.com/NeuralNine/thrdr.git
 cd thrdr
 cargo install --path .
 ```
 
-Or run directly during development:
-
-```bash
-cargo run
-```
-
 ## Usage
 
 ```bash
-thrdr                       # open the interactive TUI
-thrdr redis cache           # open TUI with an initial search query
-thrdr --tool claude         # start filtered to a single harness
-thrdr --list cache -n 10    # print matches to stdout (script/pipe friendly)
+thrdr                                # open the interactive TUI
+thrdr redis cache                    # open TUI with an initial search query
+thrdr --tool claude --tag backend    # start filtered by harness and tag
+thrdr --list cache -n 10             # print matches to stdout (script/pipe friendly)
+thrdr --export backup.zip            # export matching sessions to a .zip archive
+thrdr --import backup.zip            # restore sessions (native for claude/codex/omp, handoff for agy)
+thrdr --import backup.zip --archive  # import read-only into thrdr without touching harness dirs
 ```
 
 ## Keybindings
 
 | Key | Action |
 | --- | --- |
-| Type | Live search across titles, folders, and chat content |
+| Type | Live search across titles, tags, folders, and chat content |
 | `↑` / `↓` or `Ctrl+k` / `Ctrl+j` | Move selection up / down |
 | `Enter` | Resume selected session via its official CLI |
 | `Tab` | Cycle tool filter (`all` → `claude` → `codex` → `agy` → `omp`) |
+| `Shift+Tab` | Cycle tag filter |
 | `Ctrl+t` | Cycle time range (`all` → `24h` → `7d` → `30d`) |
 | `Ctrl+f` | Toggle project folder sidebar |
+| `Ctrl+r` | Rename selected session (`thrdr`-only alias) |
+| `Ctrl+g` | Add, toggle, delete, and recolor tags (`←`/`→` swatch picker) |
+| `Ctrl+e` | Select/export mode (`Space` mark, `a` all filtered, `Enter` export, `i` import) |
+| `Ctrl+o` | Open settings menu |
 | `Ctrl+/` | Search within the selected session (`Enter`/`↑`/`↓` to step matches) |
 | `Alt+j` / `Alt+k` or `Alt+↓` / `Alt+↑` | Scroll preview pane |
 | `Esc` | Clear search / clear filters / quit |
 
 ## Roadmap
 
-- Custom colored text labels and label filtering
 - Compact dmenu-style popup mode for quick lookups
 - Persistent SQLite FTS5 index for instant cold starts on very large histories
+- Prebuilt GitHub Release binaries and Homebrew formula
+
+## License
+
+MIT — see [LICENSE](LICENSE).
