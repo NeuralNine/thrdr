@@ -22,6 +22,7 @@ use crate::search::{self, Filters, MatchLoc, SearchHit};
 enum Focus {
     Sessions,
     Folders,
+    PreviewSearch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,31 @@ impl WrappedPreview {
         }
         primary_row.or(any_row).or(first_row)
     }
+
+    /// Collect every visual row matching an in-session search query.
+    fn find_all_rows(&self, phrase_lc: &str, terms: &[String]) -> Vec<usize> {
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let mut exact = Vec::new();
+        let mut fallback = Vec::new();
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            if row.kind != RowKind::Text {
+                continue;
+            }
+            let lc = row.text.to_lowercase();
+            if terms.len() > 1 {
+                if lc.contains(phrase_lc) {
+                    exact.push(row_idx);
+                } else if terms.iter().any(|t| lc.contains(t.as_str())) {
+                    fallback.push(row_idx);
+                }
+            } else if lc.contains(terms[0].as_str()) {
+                exact.push(row_idx);
+            }
+        }
+        if !exact.is_empty() { exact } else { fallback }
+    }
 }
 
 /// Word-wrap a single line into visual chunks of at most `width` characters.
@@ -188,6 +214,9 @@ struct App {
     wrapped_preview: Option<WrappedPreview>,
     preview_scroll: usize,
     needs_scroll_to_match: bool,
+    preview_query: String,
+    preview_matches: Vec<usize>,
+    preview_match_idx: usize,
 }
 
 impl App {
@@ -213,6 +242,9 @@ impl App {
             wrapped_preview: None,
             preview_scroll: 0,
             needs_scroll_to_match: true,
+            preview_query: String::new(),
+            preview_matches: Vec::new(),
+            preview_match_idx: 0,
         };
         app.refresh_hits();
         app
@@ -229,11 +261,49 @@ impl App {
             .collect()
     }
 
+    fn preview_phrase(&self) -> String {
+        self.preview_query.trim().to_lowercase()
+    }
+
+    fn preview_terms(&self) -> Vec<String> {
+        self.preview_phrase()
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
     fn refresh_hits(&mut self) {
         self.hits = search::search(&self.sessions, &self.query, &self.filters);
         self.selected = 0;
         self.list_scroll = 0;
+        self.preview_query.clear();
+        self.preview_matches.clear();
+        self.preview_match_idx = 0;
         self.needs_scroll_to_match = true;
+    }
+
+    fn refresh_preview_matches(&mut self) {
+        let phrase = self.preview_phrase();
+        let terms = self.preview_terms();
+        self.preview_matches = self
+            .wrapped_preview
+            .as_ref()
+            .map(|w| w.find_all_rows(&phrase, &terms))
+            .unwrap_or_default();
+        self.preview_match_idx = 0;
+        if let Some(&row) = self.preview_matches.first() {
+            self.preview_scroll = row.saturating_sub(2);
+        }
+    }
+
+    fn step_preview_match(&mut self, delta: isize) {
+        if self.preview_matches.is_empty() {
+            return;
+        }
+        let len = self.preview_matches.len() as isize;
+        self.preview_match_idx = (self.preview_match_idx as isize + delta).rem_euclid(len) as usize;
+        let row = self.preview_matches[self.preview_match_idx];
+        self.preview_scroll = row.saturating_sub(2);
     }
 
     fn selected_hit(&self) -> Option<&SearchHit> {
@@ -247,6 +317,7 @@ impl App {
     fn ensure_wrapped(&mut self, width: usize) {
         let Some(session_idx) = self.selected_session_idx() else {
             self.wrapped_preview = None;
+            self.preview_matches.clear();
             return;
         };
 
@@ -258,10 +329,14 @@ impl App {
         if rebuild {
             let messages = &self.sessions[session_idx].messages;
             self.wrapped_preview = Some(WrappedPreview::build(session_idx, messages, wrap_w));
-            self.needs_scroll_to_match = true;
+            if !self.preview_query.is_empty() {
+                self.refresh_preview_matches();
+            } else {
+                self.needs_scroll_to_match = true;
+            }
         }
 
-        if self.needs_scroll_to_match {
+        if self.needs_scroll_to_match && self.preview_query.is_empty() {
             self.needs_scroll_to_match = false;
             let phrase = self.query_phrase();
             let terms = self.query_terms();
@@ -293,6 +368,9 @@ impl App {
         if next != self.selected {
             self.selected = next;
             self.preview_scroll = 0;
+            self.preview_query.clear();
+            self.preview_matches.clear();
+            self.preview_match_idx = 0;
             self.needs_scroll_to_match = true;
         }
     }
@@ -381,9 +459,21 @@ fn event_loop(
 fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     if ctrl && key.code == KeyCode::Char('c') {
         return Some(None);
+    }
+
+    // In Unix terminals, Ctrl+/ sends ASCII 0x1F, which crossterm decodes as Ctrl+'7'
+    // (modern protocols send Ctrl+'/', Windows/others send Ctrl+'_').
+    if ctrl && matches!(key.code, KeyCode::Char('/' | '_' | '7')) {
+        if app.focus == Focus::PreviewSearch {
+            app.focus = Focus::Sessions;
+        } else if app.selected_session_idx().is_some() {
+            app.focus = Focus::PreviewSearch;
+        }
+        return None;
     }
 
     match key.code {
@@ -427,6 +517,34 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<Session>> {
     }
 
     match app.focus {
+        Focus::PreviewSearch => match key.code {
+            KeyCode::Esc => {
+                app.preview_query.clear();
+                app.preview_matches.clear();
+                app.preview_match_idx = 0;
+                app.focus = Focus::Sessions;
+                app.needs_scroll_to_match = true;
+            }
+            KeyCode::Enter if shift => app.step_preview_match(-1),
+            KeyCode::Enter | KeyCode::Down => app.step_preview_match(1),
+            KeyCode::Up => app.step_preview_match(-1),
+            KeyCode::Char('n' | 'j') if ctrl => app.step_preview_match(1),
+            KeyCode::Char('p' | 'k') if ctrl => app.step_preview_match(-1),
+            KeyCode::Char('w') if ctrl => {
+                app.preview_query.clear();
+                app.refresh_preview_matches();
+            }
+            KeyCode::Backspace => {
+                if app.preview_query.pop().is_some() {
+                    app.refresh_preview_matches();
+                }
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                app.preview_query.push(c);
+                app.refresh_preview_matches();
+            }
+            _ => {}
+        },
         Focus::Folders => match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.move_folder(-1),
             KeyCode::Down | KeyCode::Char('j') => app.move_folder(1),
@@ -656,7 +774,10 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default().borders(Borders::ALL).title(" Preview ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Preview ")
+        .border_style(border_style(app.focus == Focus::PreviewSearch));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -665,23 +786,48 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
 
-    let phrase = app.query_phrase();
-    let terms = app.query_terms();
+    let show_in_session_bar =
+        app.focus == Focus::PreviewSearch || !app.preview_query.is_empty();
+    let use_preview_query = !app.preview_query.is_empty();
+    let (phrase, terms) = if use_preview_query {
+        (app.preview_phrase(), app.preview_terms())
+    } else {
+        (app.query_phrase(), app.query_terms())
+    };
     let dim = Style::default().fg(Color::DarkGray);
     let bold = Style::default().add_modifier(Modifier::BOLD);
 
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(4), Constraint::Min(1)])
-        .split(inner);
+    let (header_area, search_bar_area, body_area) = if show_in_session_bar {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(inner);
+        (sections[0], Some(sections[1]), sections[2])
+    } else {
+        let sections = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(4), Constraint::Min(1)])
+            .split(inner);
+        (sections[0], None, sections[1])
+    };
 
     let s = &app.sessions[idx];
     let mut title_line = vec![Span::styled("Title: ", dim)];
-    title_line.extend(highlight_spans(&s.title, &phrase, &terms, bold, true));
+    title_line.extend(highlight_spans(&s.title, &phrase, &terms, bold, !use_preview_query));
 
     let cwd_display = s.short_cwd(Some(&app.home));
     let mut dir_line = vec![Span::styled("Dir:   ", dim)];
-    dir_line.extend(highlight_spans(&cwd_display, &phrase, &terms, Style::default(), true));
+    dir_line.extend(highlight_spans(
+        &cwd_display,
+        &phrase,
+        &terms,
+        Style::default(),
+        !use_preview_query,
+    ));
 
     let header = Paragraph::new(vec![
         Line::from(title_line),
@@ -695,10 +841,39 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         ]),
         Line::from(Span::styled("─".repeat(inner.width as usize), dim)),
     ]);
-    frame.render_widget(header, sections[0]);
+    frame.render_widget(header, header_area);
 
-    let body_area = sections[1];
-    app.ensure_wrapped(body_area.width as usize);
+    let wrap_width = if use_preview_query {
+        (body_area.width as usize).saturating_sub(1)
+    } else {
+        body_area.width as usize
+    };
+    app.ensure_wrapped(wrap_width);
+
+    if let Some(bar_area) = search_bar_area {
+        let count_text = if app.preview_query.is_empty() {
+            String::new()
+        } else if app.preview_matches.is_empty() {
+            "  0/0".to_string()
+        } else {
+            format!("  {}/{}", app.preview_match_idx + 1, app.preview_matches.len())
+        };
+        let mut bar_spans = vec![
+            Span::styled(
+                "/ ",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(&app.preview_query),
+        ];
+        if app.focus == Focus::PreviewSearch {
+            bar_spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
+        }
+        bar_spans.push(Span::styled(count_text, Style::default().fg(Color::Yellow)));
+        frame.render_widget(
+            Paragraph::new(Line::from(bar_spans)).style(Style::default().bg(Color::Indexed(235))),
+            bar_area,
+        );
+    }
 
     let Some(wrapped) = &app.wrapped_preview else {
         return;
@@ -719,27 +894,41 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let start = app.preview_scroll;
     let end = (start + viewport).min(wrapped.rows.len());
+    let active_match_row = app.preview_matches.get(app.preview_match_idx).copied();
 
     // Highlight ONLY the visible viewport rows (~30 lines) so frames stay instant.
     let visible_lines: Vec<Line> = wrapped.rows[start..end]
         .iter()
-        .map(|row| match row.kind {
-            RowKind::RoleUser => Line::from(Span::styled(
-                row.text.as_str(),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-            RowKind::RoleAssistant => Line::from(Span::styled(
-                row.text.as_str(),
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-            )),
-            RowKind::Blank => Line::from(""),
-            RowKind::Text => Line::from(highlight_spans(
-                &row.text,
-                &phrase,
-                &terms,
-                Style::default(),
-                false,
-            )),
+        .enumerate()
+        .map(|(offset, row)| {
+            let row_idx = start + offset;
+            let mut spans = Vec::new();
+            if use_preview_query {
+                if active_match_row == Some(row_idx) {
+                    spans.push(Span::styled("▎", Style::default().fg(Color::LightRed)));
+                } else {
+                    spans.push(Span::raw(" "));
+                }
+            }
+            match row.kind {
+                RowKind::RoleUser => spans.push(Span::styled(
+                    row.text.as_str(),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )),
+                RowKind::RoleAssistant => spans.push(Span::styled(
+                    row.text.as_str(),
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                )),
+                RowKind::Blank => {}
+                RowKind::Text => spans.extend(highlight_spans(
+                    &row.text,
+                    &phrase,
+                    &terms,
+                    Style::default(),
+                    false,
+                )),
+            }
+            Line::from(spans)
         })
         .collect();
 
@@ -749,9 +938,12 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let text = match app.focus {
         Focus::Sessions => {
-            " ↑↓/^jk move  Enter resume  Tab tool  ^T time  ^F folders  Alt+jk/↑↓ preview  Esc clear/quit "
+            " ↑↓/^jk move  Enter resume  Tab tool  ^T time  ^F folders  ^/ find  Alt+jk/↑↓ preview  Esc clear/quit "
         }
         Focus::Folders => " ↑↓/jk move  Enter filter folder  Esc back  ^F close ",
+        Focus::PreviewSearch => {
+            " type to find in session  Enter/↓/^n next  ↑/^p prev  Alt+jk/↑↓ scroll  Esc back "
+        }
     };
     let footer = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, area);
@@ -924,5 +1116,44 @@ mod tests {
             )
             .expect("should find exact row");
         assert!(wrapped.rows[row].text.contains("example"));
+    }
+
+    #[test]
+    fn finds_and_cycles_matches_within_session() {
+        let msgs = vec![
+            PreviewMessage {
+                is_user: true,
+                text: "first foo line\nsecond line".to_string(),
+            },
+            PreviewMessage {
+                is_user: false,
+                text: "another foo match here".to_string(),
+            },
+        ];
+        let wrapped = WrappedPreview::build(0, &msgs, 40);
+        let rows = wrapped.find_all_rows("foo", &["foo".to_string()]);
+        assert_eq!(rows.len(), 2);
+        assert!(wrapped.rows[rows[0]].text.contains("first foo"));
+        assert!(wrapped.rows[rows[1]].text.contains("another foo"));
+    }
+
+    #[test]
+    fn ctrl_slash_unix_encoding_enters_preview_search() {
+        let s = Session::new(
+            "1".to_string(),
+            Tool::Claude,
+            "Test".to_string(),
+            None,
+            None,
+            PathBuf::from("/tmp/s.jsonl"),
+            vec![PreviewMessage {
+                is_user: true,
+                text: "hello".to_string(),
+            }],
+        );
+        let mut app = App::new(vec![s], PathBuf::from("/tmp"), String::new(), None);
+        // Crossterm decodes Unix 0x1F (Ctrl+/) as Ctrl+'7'.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::PreviewSearch);
     }
 }
