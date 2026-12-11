@@ -1,15 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Local};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::cursor;
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -1395,22 +1400,73 @@ fn build_folder_list(sessions: &[Session], include_subagents: bool) -> Vec<(Opti
     items
 }
 
+#[derive(Clone, Copy)]
+enum KeyboardMode {
+    None,
+    Kitty,
+    ModifyOtherKeys,
+}
+
+struct TerminalCleanup {
+    alt_screen: bool,
+    keyboard_mode: KeyboardMode,
+}
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        match self.keyboard_mode {
+            KeyboardMode::Kitty => {
+                let _ = execute!(out, PopKeyboardEnhancementFlags);
+            }
+            KeyboardMode::ModifyOtherKeys => {
+                let _ = out.write_all(b"\x1b[>4;0m");
+                let _ = out.flush();
+            }
+            KeyboardMode::None => {}
+        }
+        if self.alt_screen {
+            let _ = execute!(out, LeaveAlternateScreen);
+        }
+        let _ = execute!(out, cursor::Show);
+        let _ = disable_raw_mode();
+    }
+}
+
 /// Launch the interactive TUI. Returns `Some(action)` if the user chose to resume or hand off a session.
 pub fn run(opts: RunOptions) -> io::Result<Option<LaunchAction>> {
     enable_raw_mode()?;
+    let mut cleanup = TerminalCleanup {
+        alt_screen: false,
+        keyboard_mode: KeyboardMode::None,
+    };
+
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
+    cleanup.alt_screen = true;
+
+    // Opt into enhanced key reporting so Shift+Enter is distinguishable from plain Enter.
+    // Skip Kitty probing inside tmux to avoid query timeouts, using modifyOtherKeys=1 instead.
+    let use_kitty = std::env::var_os("TMUX").is_none()
+        && supports_keyboard_enhancement().unwrap_or(false);
+    if use_kitty {
+        if execute!(
+            stdout,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+        {
+            cleanup.keyboard_mode = KeyboardMode::Kitty;
+        }
+    } else if stdout.write_all(b"\x1b[>4;1m").is_ok() && stdout.flush().is_ok() {
+        cleanup.keyboard_mode = KeyboardMode::ModifyOtherKeys;
+    }
+
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(opts);
-    let result = event_loop(&mut terminal, &mut app);
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-
-    result
+    event_loop(&mut terminal, &mut app)
 }
 
 fn event_loop(
@@ -1491,6 +1547,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
     }
 
     match key.code {
+        KeyCode::Tab if shift => {
+            app.cycle_tag_filter();
+            return None;
+        }
         KeyCode::Tab => {
             app.filters.tool = Tool::next_filter(app.filters.tool);
             app.refresh_hits();
@@ -1564,7 +1624,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                 app.focus = Focus::Sessions;
                 app.needs_scroll_to_match = true;
             }
-            KeyCode::Enter if shift => app.step_preview_match(-1),
+            KeyCode::Enter if shift || alt => app.step_preview_match(-1),
             KeyCode::Enter | KeyCode::Down => app.step_preview_match(1),
             KeyCode::Up => app.step_preview_match(-1),
             KeyCode::Char('n' | 'j') if ctrl => app.step_preview_match(1),
@@ -1605,7 +1665,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                 app.query.clear();
                 app.refresh_hits();
             }
-            KeyCode::Enter if shift => app.open_open_with_modal(),
+            // Match Shift+Enter (Kitty/modifyOtherKeys), Alt+Enter (\x1b\r from terminal Shift+Enter bindings), and Ctrl+Enter.
+            KeyCode::Enter if shift || alt || ctrl => app.open_open_with_modal(),
             KeyCode::Enter => {
                 if let Some(idx) = app.selected_session_idx() {
                     return Some(Some(LaunchAction::Resume(app.sessions[idx].clone())));
@@ -2707,7 +2768,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         Focus::Sessions => &[
             ("↑↓", "move"),
             ("⏎", "resume"),
-            ("^X", "open with"),
+            ("⇧⏎", "open with"),
             ("Tab", "tool"),
             ("⇧Tab", "tag"),
             ("^F", "dirs"),
@@ -3998,10 +4059,12 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
-        // Shift+Tab cycles tag filter
+        // Shift+Tab cycles tag filter (both legacy BackTab and Kitty Tab+SHIFT)
         handle_key(&mut app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
         assert_eq!(app.filters.tag.as_deref(), Some("backend"));
         assert_eq!(app.hits.len(), 1);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(app.filters.tag, None);
         let _ = std::fs::remove_file(&app.meta_path);
     }
 
@@ -4341,7 +4404,21 @@ mod tests {
         // Override available tools deterministically (exclude Agy to verify unavailable tools are omitted).
         app.available_tools = vec![Tool::Claude, Tool::Codex, Tool::Omp];
 
-        // Trigger via Shift+Enter
+        // Trigger via Shift+Enter, Alt+Enter (\x1b\r Shift+Enter binding), and Ctrl+Enter
+        assert!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)).is_none()
+        );
+        assert_eq!(app.focus, Focus::OpenWithModal);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
+        assert!(
+            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)).is_none()
+        );
+        assert_eq!(app.focus, Focus::OpenWithModal);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+
         assert!(
             handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)).is_none()
         );
@@ -4381,9 +4458,9 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
-        // Sessions footer shows ^X open with
+        // Sessions footer shows ⇧⏎ open with
         terminal.draw(|f| render(f, &mut app)).unwrap();
-        assert!(buffer_text(terminal.backend().buffer()).contains("^X open with"));
+        assert!(buffer_text(terminal.backend().buffer()).contains("⇧⏎ open with"));
 
         // Trigger via Ctrl+X, navigate down, and press Enter for Handoff
         assert!(
