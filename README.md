@@ -5,7 +5,7 @@
 <h3 align="center">A local TUI session finder &amp; organizer for coding agents.</h3>
 
 <p align="center">
-  Fuzzy-search titles, folders, and chat history across Claude Code, Codex, Antigravity (<code>agy</code>), and <code>omp</code>—then press Enter to resume right where you left off.
+  Fuzzy-search, tag, rename, and export your coding-agent sessions across harnesses—then press Enter to resume right where you left off.
 </p>
 
 <p align="center">
