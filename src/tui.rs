@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::Local;
+use chrono::{DateTime, Local};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -383,6 +384,10 @@ impl TextInput {
         self.value.chars().count()
     }
 
+    fn cursor_at_end(&self) -> bool {
+        self.cursor >= self.char_len()
+    }
+
     fn byte_index(&self, char_idx: usize) -> usize {
         self.value
             .char_indices()
@@ -542,6 +547,123 @@ impl TextInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerKind {
+    Parent,
+    Dir,
+    Zip,
+}
+
+/// One row of the import modal's file chooser.
+#[derive(Debug, Clone)]
+struct PickerEntry {
+    kind: PickerKind,
+    name: String,
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Resolves `.` and `..` without touching the filesystem, so symlinked folders keep their path.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Splits the import input into the folder to list and the name filter typed after the last `/`.
+/// Relative input resolves against `home`, where the chooser starts.
+fn split_picker_input(raw: &str, home: &Path) -> (PathBuf, String) {
+    let input = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let (dir_part, filter) = match input.rfind('/') {
+        Some(i) => (&input[..=i], &input[i + 1..]),
+        None if input == "~" => ("~", ""),
+        None => ("", input),
+    };
+    let dir = transfer::expand_tilde_str(dir_part, home);
+    let dir = if dir.is_absolute() { dir } else { home.join(dir) };
+    (normalize_lexical(&dir), filter.to_string())
+}
+
+/// Formats a folder as chooser input: `~/…/` under home, otherwise absolute, always ending in `/`.
+fn picker_dir_input(dir: &Path, home: &Path) -> String {
+    let mut s = match dir.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy()),
+        Err(_) => dir.to_string_lossy().into_owned(),
+    };
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+/// Lists `..`, then `.zip` files (newest first), then subfolders of `dir` whose name contains
+/// `filter`, ignoring case. Hidden entries only show once the filter starts with `.`.
+fn list_picker_entries(dir: &Path, filter: &str) -> io::Result<Vec<PickerEntry>> {
+    let needle = filter.to_lowercase();
+    let show_hidden = filter.starts_with('.');
+    let mut dirs = Vec::new();
+    let mut zips = Vec::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if (name.starts_with('.') && !show_hidden) || !name.to_lowercase().contains(&needle) {
+            continue;
+        }
+        let path = entry.path();
+        // Follows symlinks, so a linked folder or archive is listed like the real thing.
+        let Ok(md) = fs::metadata(&path) else {
+            continue;
+        };
+        let is_zip = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if md.is_dir() {
+            dirs.push(PickerEntry {
+                kind: PickerKind::Dir,
+                name,
+                path,
+                size: 0,
+                modified: None,
+            });
+        } else if md.is_file() && is_zip {
+            zips.push(PickerEntry {
+                kind: PickerKind::Zip,
+                name,
+                path,
+                size: md.len(),
+                modified: md.modified().ok(),
+            });
+        }
+    }
+    zips.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+    dirs.sort_by_key(|e| e.name.to_lowercase());
+
+    let mut out = Vec::with_capacity(dirs.len() + zips.len() + 1);
+    if filter.is_empty()
+        && let Some(parent) = dir.parent()
+    {
+        out.push(PickerEntry {
+            kind: PickerKind::Parent,
+            name: "..".to_string(),
+            path: parent.to_path_buf(),
+            size: 0,
+            modified: None,
+        });
+    }
+    out.extend(zips);
+    out.extend(dirs);
+    Ok(out)
+}
+
 struct App {
     sessions: Vec<Session>,
     subagents_loaded: bool,
@@ -579,6 +701,10 @@ struct App {
     import_input: TextInput,
     import_mode: ImportMode,
     import_error: Option<String>,
+    import_entries: Vec<PickerEntry>,
+    import_selected: usize,
+    import_scroll: usize,
+    import_list_error: Option<String>,
     available_tools: Vec<Tool>,
     open_with_tools: Vec<Tool>,
     open_with_selected: usize,
@@ -635,6 +761,10 @@ impl App {
             import_input: TextInput::default(),
             import_mode: ImportMode::Native,
             import_error: None,
+            import_entries: Vec::new(),
+            import_selected: 0,
+            import_scroll: 0,
+            import_list_error: None,
             available_tools: resume::available_tools(),
             open_with_tools: Vec::new(),
             open_with_selected: 0,
@@ -936,10 +1066,74 @@ impl App {
     }
 
     fn open_import_modal(&mut self) {
-        self.import_input.clear();
+        self.import_input.set("~/".to_string());
         self.import_mode = ImportMode::Native;
         self.import_error = None;
+        self.refresh_import_entries();
         self.focus = Focus::ImportModal;
+    }
+
+    /// Re-lists the folder the import input points at and selects the best match:
+    /// an exact name, else the newest archive, else the first folder.
+    fn refresh_import_entries(&mut self) {
+        let (dir, filter) = split_picker_input(self.import_input.as_str(), &self.home);
+        match list_picker_entries(&dir, &filter) {
+            Ok(entries) => {
+                self.import_entries = entries;
+                self.import_list_error = None;
+            }
+            Err(err) => {
+                self.import_entries.clear();
+                self.import_list_error = Some(format!(
+                    "cannot read {}: {err}",
+                    picker_dir_input(&dir, &self.home)
+                ));
+            }
+        }
+        let entries = &self.import_entries;
+        let first = |kind| entries.iter().position(|e| e.kind == kind);
+        self.import_selected = entries
+            .iter()
+            .position(|e| e.kind != PickerKind::Parent && e.name == filter)
+            .or_else(|| first(PickerKind::Zip))
+            .or_else(|| first(PickerKind::Dir))
+            .unwrap_or(0);
+        self.import_scroll = 0;
+    }
+
+    fn import_navigate(&mut self, dir: &Path) {
+        self.import_input.set(picker_dir_input(dir, &self.home));
+        self.import_error = None;
+        self.refresh_import_entries();
+    }
+
+    fn move_import_selection(&mut self, delta: isize) {
+        let last = self.import_entries.len().saturating_sub(1);
+        self.import_selected = self.import_selected.saturating_add_signed(delta).min(last);
+    }
+
+    /// Enter in the import modal: open a folder, or import the selected archive.
+    fn activate_import_entry(&mut self) {
+        if let Some(entry) = self.import_entries.get(self.import_selected) {
+            let (kind, path) = (entry.kind, entry.path.clone());
+            match kind {
+                PickerKind::Parent | PickerKind::Dir => self.import_navigate(&path),
+                PickerKind::Zip => self.execute_import(&path),
+            }
+            return;
+        }
+        // Nothing listed matches: fall back to the typed path, e.g. an archive not named .zip.
+        let (dir, name) = split_picker_input(self.import_input.as_str(), &self.home);
+        if name.is_empty() {
+            self.import_error = Some("Pick a .zip archive".to_string());
+            return;
+        }
+        let path = dir.join(name);
+        if path.is_dir() {
+            self.import_navigate(&path);
+        } else {
+            self.execute_import(&path);
+        }
     }
 
     fn execute_export(&mut self) {
@@ -982,19 +1176,9 @@ impl App {
         }
     }
 
-    fn execute_import(&mut self) {
-        let raw = self
-            .import_input
-            .as_str()
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'');
-        if raw.is_empty() {
-            self.import_error = Some("Enter a .zip archive path".to_string());
-            return;
-        }
-        let src = transfer::expand_tilde_str(raw, &self.home);
+    fn execute_import(&mut self, src: &Path) {
         match transfer::import_archive(
-            &src,
+            src,
             &self.home,
             &mut self.meta,
             &self.meta_path,
@@ -1557,10 +1741,35 @@ fn handle_import_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
             };
             app.import_error = None;
         }
-        KeyCode::Enter => app.execute_import(),
+        KeyCode::Enter => app.activate_import_entry(),
+        KeyCode::Up => app.move_import_selection(-1),
+        KeyCode::Down => app.move_import_selection(1),
+        KeyCode::Char('p') if ctrl => app.move_import_selection(-1),
+        KeyCode::Char('n') if ctrl => app.move_import_selection(1),
+        // Backspace right after a `/` goes up one folder instead of deleting the slash.
+        KeyCode::Backspace
+            if app.import_input.cursor_at_end() && app.import_input.as_str().ends_with('/') =>
+        {
+            let (dir, _) = split_picker_input(app.import_input.as_str(), &app.home);
+            if let Some(parent) = dir.parent() {
+                app.import_navigate(parent);
+            }
+        }
+        // As in Emacs: `/` or `~` typed right after a `/` starts a fresh path from root or home.
+        KeyCode::Char(c @ ('/' | '~'))
+            if !ctrl
+                && !alt
+                && app.import_input.cursor_at_end()
+                && app.import_input.as_str().ends_with('/') =>
+        {
+            app.import_input.set(c.to_string());
+            app.import_error = None;
+            app.refresh_import_entries();
+        }
         _ => {
             if app.import_input.handle_edit_key(key, ctrl, alt) {
                 app.import_error = None;
+                app.refresh_import_entries();
             }
         }
     }
@@ -2546,7 +2755,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         ],
         Focus::ExportModal => &[("⏎", "export"), ("^W", "clear"), ("Esc", "back")],
         Focus::ImportModal => &[
-            ("⏎", "import"),
+            ("⏎", "open/import"),
+            ("↑↓", "pick"),
+            ("⌫", "up"),
             ("Tab", "mode"),
             ("^W", "clear"),
             ("Esc", "cancel"),
@@ -2940,9 +3151,11 @@ fn render_export_modal(frame: &mut Frame, app: &App) {
     );
 }
 
-fn render_import_modal(frame: &mut Frame, app: &App) {
-    let width = frame.area().width.saturating_sub(4).clamp(44, 68);
-    let popup = centered_rect(width, 7, frame.area());
+fn render_import_modal(frame: &mut Frame, app: &mut App) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).clamp(52, 80);
+    let list_rows = (area.height.saturating_sub(13) as usize).clamp(3, 10);
+    let popup = centered_rect(width, (list_rows + 8) as u16, area);
 
     let title = Line::from(vec![
         Span::styled(
@@ -2967,10 +3180,44 @@ fn render_import_modal(frame: &mut Frame, app: &App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    input_line.extend(
-        app.import_input
-            .render_spans(input_budget, "~/thrdr-export.zip"),
-    );
+    input_line.extend(app.import_input.render_spans(input_budget, "~/"));
+
+    let mut lines = Vec::with_capacity(list_rows + 6);
+    lines.push(Line::from(input_line));
+
+    if app.import_selected < app.import_scroll {
+        app.import_scroll = app.import_selected;
+    } else if app.import_selected >= app.import_scroll + list_rows {
+        app.import_scroll = app.import_selected + 1 - list_rows;
+    }
+    if app.import_entries.is_empty() {
+        let (msg, style) = match &app.import_list_error {
+            Some(err) => (err.as_str(), Style::default().fg(Color::Red)),
+            None => ("no .zip files or folders match", Style::default().fg(COL_DIM)),
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_width(&format!("  {msg}"), inner_w),
+            style,
+        )));
+    } else {
+        for (idx, entry) in app
+            .import_entries
+            .iter()
+            .enumerate()
+            .skip(app.import_scroll)
+            .take(list_rows)
+        {
+            lines.push(picker_row(entry, idx == app.import_selected, inner_w));
+        }
+    }
+    while lines.len() < list_rows + 1 {
+        lines.push(Line::default());
+    }
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
 
     let active_pill = Style::default()
         .fg(Color::Black)
@@ -3004,27 +3251,62 @@ fn render_import_modal(frame: &mut Frame, app: &App) {
         ))
     };
 
-    let divider = Line::from(Span::styled(
-        "─".repeat(inner_w),
-        Style::default().fg(COL_BORDER),
-    ));
     let hints = Line::from(hint_spans(&[
-        ("⏎", "import"),
+        ("⏎", "open"),
+        ("↑↓", "pick"),
+        ("⌫", "up"),
         ("Tab", "mode"),
-        ("^W", "clear"),
         ("Esc", "cancel"),
     ]));
 
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(input_line),
-            mode_line,
-            info_line,
-            divider,
-            hints,
-        ]),
-        inner,
-    );
+    lines.push(divider.clone());
+    lines.push(mode_line);
+    lines.push(info_line);
+    lines.push(divider);
+    lines.push(hints);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One chooser row: folders in blue with a trailing `/`, archives with size and modified time.
+fn picker_row(entry: &PickerEntry, is_sel: bool, width: usize) -> Line<'static> {
+    let bg = is_sel.then_some(COL_SEL_BG);
+    let marker = if is_sel {
+        Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+    } else {
+        Span::raw(" ")
+    };
+    let (label, color) = match entry.kind {
+        PickerKind::Parent => ("../".to_string(), COL_HEADING),
+        PickerKind::Dir => (format!("{}/", entry.name), COL_HEADING),
+        PickerKind::Zip if is_sel => (entry.name.clone(), Color::White),
+        PickerKind::Zip => (entry.name.clone(), COL_MUTED),
+    };
+    let detail = if entry.kind == PickerKind::Zip {
+        let size = transfer::format_bytes(entry.size);
+        match entry.modified {
+            Some(t) if width >= 64 => {
+                let when = DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M");
+                format!("{size}  {when} ")
+            }
+            _ => format!("{size} "),
+        }
+    } else {
+        String::new()
+    };
+    let detail_w = display_width(&detail);
+    let name = truncate_width(&label, width.saturating_sub(3 + detail_w));
+    let gap = width.saturating_sub(2 + display_width(&name) + detail_w);
+    let mut name_style = apply_bg(Style::default().fg(color), bg);
+    if is_sel {
+        name_style = name_style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(vec![
+        marker,
+        Span::styled(" ", apply_bg(Style::default(), bg)),
+        Span::styled(name, name_style),
+        Span::styled(" ".repeat(gap), apply_bg(Style::default(), bg)),
+        Span::styled(detail, apply_bg(Style::default().fg(COL_DIM), bg)),
+    ])
 }
 
 fn render_tag_modal(frame: &mut Frame, app: &mut App) {
@@ -3933,6 +4215,124 @@ mod tests {
         assert!(buffer_text(terminal.backend().buffer()).contains("^E export"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_file_chooser_lists_navigates_and_filters() {
+        let home = std::env::temp_dir().join(format!("thrdr-tui-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        std::fs::create_dir_all(home.join(".hidden")).unwrap();
+        std::fs::write(home.join("a.zip"), b"x").unwrap();
+        std::fs::write(home.join("B.ZIP"), b"x").unwrap();
+        std::fs::write(home.join("notes.txt"), b"x").unwrap();
+        std::fs::write(home.join("sub/inner.zip"), b"x").unwrap();
+
+        let mut app = App::new(RunOptions {
+            sessions: Vec::new(),
+            home: home.clone(),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            meta: MetaStore::default(),
+            meta_path: home.join(".local/share/thrdr/meta.json"),
+            settings: Settings::default(),
+            settings_path: home.join(".config/thrdr/config.json"),
+        });
+        let names = |app: &App| -> Vec<String> {
+            app.import_entries.iter().map(|e| e.name.clone()).collect()
+        };
+        let press = |app: &mut App, code: KeyCode| {
+            handle_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+        };
+
+        // Opens in home: `..`, archives, then folders; hidden entries and non-zips are left out.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        press(&mut app, KeyCode::Char('i'));
+        assert_eq!(app.focus, Focus::ImportModal);
+        assert_eq!(app.import_input.as_str(), "~/");
+        let listed = names(&app);
+        assert_eq!(listed[0], "..");
+        assert_eq!(listed.len(), 4);
+        assert!(listed[1..3].contains(&"a.zip".to_string()));
+        assert!(listed[1..3].contains(&"B.ZIP".to_string()));
+        assert_eq!(listed[3], "sub");
+        assert_eq!(app.import_selected, 1);
+
+        // Arrows move and clamp.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.import_selected, 3);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.import_selected, 2);
+
+        // Typing filters; Enter on a folder opens it and preselects its archive.
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(names(&app), vec!["sub".to_string()]);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.import_input.as_str(), "~/sub/");
+        assert_eq!(names(&app), vec!["..".to_string(), "inner.zip".to_string()]);
+        assert_eq!(app.import_selected, 1);
+
+        // Backspace after `/` goes up a folder; `..` from home leaves the `~/` form.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.import_input.as_str(), "~/");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.import_selected, 0);
+        press(&mut app, KeyCode::Enter);
+        let parent = home.parent().unwrap();
+        assert_eq!(app.import_input.as_str(), format!("{}/", parent.display()));
+
+        // `~` or `/` right after a `/` restarts the path.
+        press(&mut app, KeyCode::Char('~'));
+        assert_eq!(app.import_input.as_str(), "~");
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.import_input.as_str(), "~/");
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.import_input.as_str(), "/");
+
+        // A dot filter reveals hidden folders; no match shows an empty list.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        press(&mut app, KeyCode::Char('.'));
+        assert!(names(&app).contains(&".hidden".to_string()));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.import_entries.is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.import_error.is_some());
+        assert_eq!(app.focus, Focus::ImportModal);
+
+        // Renders the list.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("a.zip"));
+        assert!(text.contains("sub/"));
+        assert!(text.contains("archive only"));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn split_picker_input_resolves_folder_and_filter() {
+        let home = Path::new("/home/u");
+        assert_eq!(split_picker_input("", home), (PathBuf::from("/home/u"), String::new()));
+        assert_eq!(split_picker_input("~", home), (PathBuf::from("/home/u"), String::new()));
+        assert_eq!(
+            split_picker_input("~/a/../b/x.z", home),
+            (PathBuf::from("/home/u/b"), "x.z".to_string())
+        );
+        assert_eq!(
+            split_picker_input("'/tmp/out.zip'", home),
+            (PathBuf::from("/tmp"), "out.zip".to_string())
+        );
+        assert_eq!(split_picker_input("docs/", home), (PathBuf::from("/home/u/docs"), String::new()));
+        assert_eq!(picker_dir_input(Path::new("/home/u"), home), "~/");
+        assert_eq!(picker_dir_input(Path::new("/home/u/d"), home), "~/d/");
+        assert_eq!(picker_dir_input(Path::new("/"), home), "/");
     }
 
     #[test]
