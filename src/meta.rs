@@ -13,6 +13,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Persistent user preferences stored in `~/.config/thrdr/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -24,6 +28,8 @@ pub struct Settings {
     pub default_time_range: TimeRange,
     #[serde(default = "default_true")]
     pub show_resume_cmd: bool,
+    #[serde(default = "default_true")]
+    pub pin_starred: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +39,7 @@ impl Default for Settings {
             default_tool: None,
             default_time_range: TimeRange::All,
             show_resume_cmd: true,
+            pin_starred: true,
         }
     }
 }
@@ -117,9 +124,17 @@ pub struct SessionMeta {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
 }
 
-/// Local thrdr-only metadata (aliases + colored tags). Never touches agent session files.
+impl SessionMeta {
+    pub fn is_empty(&self) -> bool {
+        self.alias.is_none() && self.tags.is_empty() && !self.starred
+    }
+}
+
+/// Local thrdr-only metadata (aliases, colored tags, stars). Never touches agent session files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetaStore {
     #[serde(default)]
@@ -163,13 +178,16 @@ impl MetaStore {
         self.tags.keys().cloned().collect()
     }
 
-    /// Apply stored aliases and tags onto discovered sessions.
+    /// Apply stored aliases, tags, and star flags onto discovered sessions.
     pub fn apply_to_sessions(&self, sessions: &mut [Session]) {
         for s in sessions {
             let key = s.storage_key();
             if let Some(meta) = self.sessions.get(&key) {
                 s.set_alias(meta.alias.clone());
                 s.set_tags(meta.tags.clone());
+                s.set_starred(meta.starred);
+            } else {
+                s.set_starred(false);
             }
         }
     }
@@ -183,10 +201,23 @@ impl MetaStore {
         let key = session.storage_key();
         let entry = self.sessions.entry(key.clone()).or_default();
         entry.alias = cleaned.clone();
-        if entry.alias.is_none() && entry.tags.is_empty() {
+        if entry.is_empty() {
             self.sessions.remove(&key);
         }
         session.set_alias(cleaned);
+    }
+
+    /// Toggle the starred/favorite state for `session`. Returns `true` if now starred.
+    pub fn toggle_star(&mut self, session: &mut Session) -> bool {
+        let key = session.storage_key();
+        let entry = self.sessions.entry(key.clone()).or_default();
+        entry.starred = !entry.starred;
+        let starred = entry.starred;
+        if entry.is_empty() {
+            self.sessions.remove(&key);
+        }
+        session.set_starred(starred);
+        starred
     }
 
     /// Create a tag (if new) with `color` and attach it to `session`.
@@ -221,7 +252,7 @@ impl MetaStore {
             true
         };
         let updated_tags = entry.tags.clone();
-        if entry.alias.is_none() && entry.tags.is_empty() {
+        if entry.is_empty() {
             self.sessions.remove(&key);
         }
         session.set_tags(updated_tags);
@@ -240,7 +271,7 @@ impl MetaStore {
         self.tags.remove(name);
         self.sessions.retain(|_, meta| {
             meta.tags.retain(|t| t != name);
-            meta.alias.is_some() || !meta.tags.is_empty()
+            !meta.is_empty()
         });
         for s in sessions {
             if s.tags.iter().any(|t| t == name) {
@@ -325,5 +356,31 @@ mod tests {
         assert!(store.tags.is_empty());
         assert!(store.sessions.is_empty());
         assert!(list[0].tags.is_empty());
+    }
+
+    #[test]
+    fn toggles_star_and_preserves_across_alias_and_tag_edits() {
+        let mut store = MetaStore::default();
+        let mut s = dummy_session();
+
+        assert!(store.toggle_star(&mut s));
+        assert!(s.starred);
+        assert!(store.sessions.contains_key(&s.storage_key()));
+
+        // Clearing an alias or deleting a tag must not drop the star metadata.
+        store.set_alias(&mut s, Some("Pinned".to_string()));
+        store.set_alias(&mut s, None);
+        assert!(s.starred);
+        assert!(store.sessions.get(&s.storage_key()).unwrap().starred);
+
+        store.create_and_assign_tag(&mut s, "fav", TagColor::Yellow);
+        let mut list = vec![s];
+        store.delete_tag(&mut list, "fav");
+        assert!(store.sessions.get(&list[0].storage_key()).unwrap().starred);
+
+        // Unstarring prunes the now-empty metadata entry.
+        assert!(!store.toggle_star(&mut list[0]));
+        assert!(!list[0].starred);
+        assert!(store.sessions.is_empty());
     }
 }

@@ -62,6 +62,8 @@ pub struct Filters {
     pub time_range: TimeRange,
     pub cwd: Option<String>,
     pub tag: Option<String>,
+    pub starred_only: bool,
+    pub pin_starred: bool,
     pub include_subagents: bool,
 }
 
@@ -71,6 +73,7 @@ impl Filters {
             || self.time_range != TimeRange::All
             || self.cwd.is_some()
             || self.tag.is_some()
+            || self.starred_only
     }
 
     pub fn clear(&mut self) {
@@ -78,6 +81,7 @@ impl Filters {
         self.time_range = TimeRange::All;
         self.cwd = None;
         self.tag = None;
+        self.starred_only = false;
     }
 }
 
@@ -127,6 +131,9 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
         if let Some(target_tag) = &filters.tag
             && !session.tags.iter().any(|t| t == target_tag)
         {
+            continue;
+        }
+        if filters.starred_only && !session.starred {
             continue;
         }
 
@@ -240,8 +247,13 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
     }
 
     hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
+        let pin_cmp = if filters.pin_starred {
+            sessions[b.index].starred.cmp(&sessions[a.index].starred)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        pin_cmp
+            .then_with(|| b.score.cmp(&a.score))
             .then_with(|| sessions[b.index].updated_at.cmp(&sessions[a.index].updated_at))
     });
     nest_subagent_hits(sessions, hits)
@@ -521,5 +533,65 @@ mod tests {
         assert_eq!(hits[1].tree_branch, Some('├'));
         assert_eq!(hits[2].tree_branch, Some('└'));
         assert_eq!(hits[3].tree_branch, None);
+    }
+
+    #[test]
+    fn pins_and_filters_starred_sessions() {
+        let now = Utc::now();
+        let mut old_starred = sample_session("s1", "Older starred chat", "rust build");
+        old_starred.updated_at = Some(now - Duration::days(10));
+        old_starred.set_starred(true);
+
+        let mut newer_plain = sample_session("s2", "Rust build newest", "rust build");
+        newer_plain.updated_at = Some(now);
+
+        let mut mid_starred = sample_session("s3", "Mid starred chat", "other");
+        mid_starred.updated_at = Some(now - Duration::days(2));
+        mid_starred.set_starred(true);
+
+        let sessions = vec![old_starred, newer_plain, mid_starred];
+
+        // Pinning enabled: starred sessions always appear first (sorted by recency among themselves).
+        let pinned = Filters {
+            pin_starred: true,
+            ..Filters::default()
+        };
+        let hits = search(&sessions, "", &pinned);
+        let ids: Vec<&str> = hits.iter().map(|h| sessions[h.index].id.as_str()).collect();
+        assert_eq!(ids, vec!["s3", "s1", "s2"]);
+
+        // Pinning enabled while searching: matching starred hit stays above higher-scoring unstarred hit.
+        let search_hits = search(&sessions, "rust build", &pinned);
+        let search_ids: Vec<&str> = search_hits
+            .iter()
+            .map(|h| sessions[h.index].id.as_str())
+            .collect();
+        assert_eq!(search_ids, vec!["s1", "s2"]);
+
+        // Pinning disabled: sorted purely by recency / score.
+        let unpinned = Filters {
+            pin_starred: false,
+            ..Filters::default()
+        };
+        let unpinned_hits = search(&sessions, "", &unpinned);
+        let unpinned_ids: Vec<&str> = unpinned_hits
+            .iter()
+            .map(|h| sessions[h.index].id.as_str())
+            .collect();
+        assert_eq!(unpinned_ids, vec!["s2", "s3", "s1"]);
+
+        // Starred-only filter returns only starred sessions.
+        let starred_only = Filters {
+            starred_only: true,
+            pin_starred: true,
+            ..Filters::default()
+        };
+        assert!(starred_only.is_active());
+        let only_hits = search(&sessions, "", &starred_only);
+        let only_ids: Vec<&str> = only_hits
+            .iter()
+            .map(|h| sessions[h.index].id.as_str())
+            .collect();
+        assert_eq!(only_ids, vec!["s3", "s1"]);
     }
 }

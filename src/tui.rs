@@ -40,13 +40,14 @@ pub struct RunOptions {
     pub initial_query: String,
     pub initial_tool: Option<Tool>,
     pub initial_tag: Option<String>,
+    pub initial_starred: bool,
     pub meta: MetaStore,
     pub meta_path: PathBuf,
     pub settings: Settings,
     pub settings_path: PathBuf,
 }
 
-const SETTINGS_COUNT: usize = 4;
+const SETTINGS_COUNT: usize = 5;
 
 // Semantic ANSI palette so thrdr automatically inherits the user's terminal color scheme
 // (One Dark, Catppuccin, Gruvbox, Nord, etc.), with subtle grayscale surfaces.
@@ -60,6 +61,7 @@ const COL_CODE_FG: Color = Color::Gray;
 const COL_HEADING: Color = Color::Blue;
 const COL_QUOTE: Color = Color::DarkGray;
 const COL_ACCENT: Color = Color::Cyan;
+const COL_STAR: Color = Color::Yellow;
 const COL_MATCH_BG: Color = Color::Red;
 const COL_USER: Color = Color::Cyan;
 const COL_ASSISTANT: Color = Color::Green;
@@ -724,6 +726,8 @@ impl App {
             tool: opts.initial_tool,
             time_range: opts.settings.default_time_range,
             tag: opts.initial_tag,
+            starred_only: opts.initial_starred,
+            pin_starred: opts.settings.pin_starred,
             include_subagents,
             ..Filters::default()
         };
@@ -947,8 +951,37 @@ impl App {
                 self.settings.show_resume_cmd = !self.settings.show_resume_cmd;
                 self.save_settings();
             }
+            4 => {
+                let keep_idx = self.selected_session_idx();
+                self.settings.pin_starred = !self.settings.pin_starred;
+                self.filters.pin_starred = self.settings.pin_starred;
+                self.save_settings();
+                if let Some(idx) = keep_idx {
+                    self.refresh_hits_keep_selected(idx);
+                } else {
+                    self.refresh_hits();
+                }
+            }
             _ => {}
         }
+    }
+
+    fn toggle_star(&mut self) {
+        let Some(idx) = self.selected_session_idx() else {
+            return;
+        };
+        self.meta.toggle_star(&mut self.sessions[idx]);
+        self.save_meta();
+        self.refresh_hits_keep_selected(idx);
+    }
+
+    fn toggle_starred_filter(&mut self) {
+        self.filters.starred_only = !self.filters.starred_only;
+        self.refresh_hits();
+    }
+
+    fn has_starred_sessions(&self) -> bool {
+        self.sessions.iter().any(|s| s.starred)
     }
 
     fn refresh_hits(&mut self) {
@@ -1565,6 +1598,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             app.refresh_hits();
             return None;
         }
+        KeyCode::Char('s' | 'S') if alt => {
+            app.toggle_starred_filter();
+            return None;
+        }
         KeyCode::Char('f') if ctrl => {
             if app.show_folders && app.focus == Focus::Folders {
                 app.show_folders = false;
@@ -1657,6 +1694,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             KeyCode::Char('p' | 'k') if ctrl => app.move_session(-1),
             KeyCode::Char('n' | 'j') if ctrl => app.move_session(1),
             KeyCode::Char('r') if ctrl => app.open_rename_modal(),
+            KeyCode::Char('s') if ctrl => app.toggle_star(),
             KeyCode::Char('g') if ctrl => app.open_tag_modal(),
             KeyCode::Char('e') if ctrl => app.enter_select_mode(),
             KeyCode::Char('o') if ctrl => app.open_settings_modal(),
@@ -2076,8 +2114,28 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
         None => None,
     };
 
+    let star_chip = if app.filters.starred_only {
+        Some(Span::styled(
+            " ★ starred ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COL_STAR)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if app.has_starred_sessions() {
+        Some(Span::styled(
+            " ★:all ",
+            Style::default().fg(COL_DIM).bg(COL_BAR_BG),
+        ))
+    } else {
+        None
+    };
+
     let mut chips = vec![tool_chip, time_chip, dir_chip];
     if let Some(chip) = tag_chip {
+        chips.push(chip);
+    }
+    if let Some(chip) = star_chip {
         chips.push(chip);
     }
     let chips_len: usize = chips
@@ -2260,6 +2318,13 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             line1.push(Span::styled(" ● ", dot));
             prefix_w += 3;
+        }
+        if s.starred {
+            line1.push(Span::styled(
+                "★ ",
+                apply_bg(Style::default().fg(COL_STAR), bg),
+            ));
+            prefix_w += display_width("★ ");
         }
         let title_budget = inner_w.saturating_sub(prefix_w + date_w + 2);
         let title_text = truncate_width(&s.title, title_budget);
@@ -2470,13 +2535,24 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let s = &app.sessions[idx];
     let inner_w = inner.width as usize;
 
-    // Header Line 1: Bold title + right-aligned colored tool pill
+    // Header Line 1: optional star + bold title + right-aligned colored tool pill
     let tool_pill_text = format!(" {} ", s.tool);
     let pill_w = display_width(&tool_pill_text);
-    let title_budget = inner_w.saturating_sub(pill_w + 2);
+    let star_w = if s.starred { display_width("★ ") } else { 0 };
+    let title_budget = inner_w.saturating_sub(pill_w + star_w + 2);
     let title_disp = truncate_width(&s.title, title_budget);
-    let title_gap = inner_w.saturating_sub(display_width(&title_disp) + pill_w);
-    let mut header_line1 = highlight_spans(&title_disp, &phrase, &terms, bold, !use_preview_query);
+    let title_gap = inner_w.saturating_sub(star_w + display_width(&title_disp) + pill_w);
+    let mut header_line1 = Vec::new();
+    if s.starred {
+        header_line1.push(Span::styled("★ ", Style::default().fg(COL_STAR)));
+    }
+    header_line1.extend(highlight_spans(
+        &title_disp,
+        &phrase,
+        &terms,
+        bold,
+        !use_preview_query,
+    ));
     if title_gap > 0 {
         header_line1.push(Span::raw(" ".repeat(title_gap)));
     }
@@ -2771,7 +2847,9 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("⇧⏎", "open with"),
             ("Tab", "tool"),
             ("⇧Tab", "tag"),
+            ("Alt+s", "★"),
             ("^F", "dirs"),
+            ("^S", "star"),
             ("^R", "rename"),
             ("^G", "tags"),
             ("^E", "export"),
@@ -2927,6 +3005,21 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
                 "off".to_string()
             },
             if app.settings.show_resume_cmd {
+                Style::default()
+                    .fg(COL_ASSISTANT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COL_DIM)
+            },
+        ),
+        (
+            "Pin starred sessions",
+            if app.settings.pin_starred {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            },
+            if app.settings.pin_starred {
                 Style::default()
                     .fg(COL_ASSISTANT)
                     .add_modifier(Modifier::BOLD)
@@ -3984,6 +4077,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_starred: false,
             meta: MetaStore::default(),
             meta_path,
             settings: Settings::default(),
@@ -4088,9 +4182,17 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(!app.settings.show_resume_cmd);
 
+        // Move to Pin starred sessions (index 4) and toggle off
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(app.settings.pin_starred);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.settings.pin_starred);
+        assert!(!app.filters.pin_starred);
+
         let loaded = Settings::load(&app.settings_path);
         assert_eq!(loaded.default_tool, Some(Tool::Claude));
         assert!(!loaded.show_resume_cmd);
+        assert!(!loaded.pin_starred);
 
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
@@ -4153,6 +4255,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_starred: false,
             meta: MetaStore::default(),
             meta_path: src_home.join(".local/share/thrdr/meta.json"),
             settings: Settings::default(),
@@ -4215,6 +4318,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_starred: false,
             meta: MetaStore::default(),
             meta_path: dst_home.join(".local/share/thrdr/meta.json"),
             settings: Settings::default(),
@@ -4297,6 +4401,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_starred: false,
             meta: MetaStore::default(),
             meta_path: home.join(".local/share/thrdr/meta.json"),
             settings: Settings::default(),
@@ -4523,6 +4628,117 @@ mod tests {
         assert_eq!(modal_lines.len(), 1);
         assert!(modal_lines[0].contains("handoff"));
         assert!(!modal_lines[0].contains("resume"));
+    }
+
+    #[test]
+    fn star_pin_setting_and_filter_flow() {
+        let now = chrono::Utc::now();
+        let older = Session::new(
+            "old-1".to_string(),
+            Tool::Claude,
+            "Older chat".to_string(),
+            Some("/tmp/proj".to_string()),
+            Some(now - chrono::Duration::days(5)),
+            PathBuf::from("/tmp/old.jsonl"),
+            vec![PreviewMessage {
+                is_user: true,
+                text: "older".to_string(),
+            }],
+        );
+        let newer = Session::new(
+            "new-2".to_string(),
+            Tool::Codex,
+            "Newer chat".to_string(),
+            Some("/tmp/proj".to_string()),
+            Some(now),
+            PathBuf::from("/tmp/new.jsonl"),
+            vec![PreviewMessage {
+                is_user: true,
+                text: "newer".to_string(),
+            }],
+        );
+
+        let meta_path = std::env::temp_dir().join(format!(
+            "thrdr-test-star-meta-{}.json",
+            std::process::id()
+        ));
+        let settings_path = std::env::temp_dir().join(format!(
+            "thrdr-test-star-cfg-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&settings_path);
+
+        let mut app = App::new(RunOptions {
+            sessions: vec![older, newer],
+            home: PathBuf::from("/tmp"),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            initial_starred: false,
+            meta: MetaStore::default(),
+            meta_path: meta_path.clone(),
+            settings: Settings::default(),
+            settings_path: settings_path.clone(),
+        });
+
+        // Initially newest session is first.
+        assert_eq!(app.sessions[app.hits[0].index].id, "new-2");
+        assert_eq!(app.sessions[app.hits[1].index].id, "old-1");
+
+        // Move down to older session and star it via Ctrl+S -> pinned to top and stays selected.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.sessions[app.selected_session_idx().unwrap()].id, "old-1");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.sessions[app.hits[0].index].starred);
+        assert_eq!(app.sessions[app.hits[0].index].id, "old-1");
+        assert_eq!(app.selected, 0);
+
+        // Render shows ★ badge, ★:all chip, and footer hints.
+        let backend = ratatui::backend::TestBackend::new(115, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("★ Older chat"));
+        assert!(text.contains("★:all"));
+        assert!(text.contains("^S star"));
+        assert!(text.contains("Alt+s ★"));
+
+        // Alt+s filters down to starred sessions only and lights up the ★ starred chip.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        assert!(app.filters.starred_only);
+        assert_eq!(app.hits.len(), 1);
+        assert_eq!(app.sessions[app.hits[0].index].id, "old-1");
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("★ starred"));
+
+        // Esc clears active starred filter back to all sessions.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.filters.starred_only);
+        assert_eq!(app.hits.len(), 2);
+
+        // Open Settings (Ctrl+O), jump to Pin starred sessions (index 4), toggle off -> chronological order.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::SettingsModal);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(terminal.backend().buffer()).contains("Pin starred sessions"));
+
+        for _ in 0..4 {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.settings.pin_starred);
+        assert_eq!(app.sessions[app.hits[0].index].id, "new-2");
+        assert_eq!(app.sessions[app.hits[1].index].id, "old-1");
+        // Selection followed the starred session down to index 1.
+        assert_eq!(app.selected, 1);
+
+        // Metadata persisted star state on disk.
+        let reloaded_meta = MetaStore::load(&meta_path);
+        assert!(reloaded_meta.sessions["claude:old-1"].starred);
+
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&settings_path);
     }
 
     fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {

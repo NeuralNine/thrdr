@@ -47,6 +47,10 @@ pub struct ExportManifest {
     pub sessions: Vec<ExportedSession>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportedSession {
     pub id: String,
@@ -57,6 +61,8 @@ pub struct ExportedSession {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,6 +441,13 @@ pub fn export_sessions(
                 .or_insert_with(|| meta.tag_color(t));
         }
 
+        let starred = meta
+            .sessions
+            .get(&key)
+            .map(|m| m.starred)
+            .unwrap_or(false)
+            || session.starred;
+
         let updated_at = session
             .updated_at
             .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true));
@@ -446,6 +459,7 @@ pub fn export_sessions(
             original_title: session.original_title.clone(),
             alias,
             tags,
+            starred,
             cwd: session.cwd.clone(),
             updated_at,
             raw_file,
@@ -753,12 +767,16 @@ fn merge_session_meta(
         .filter_map(|t| normalize_tag(t))
         .collect();
 
-    if cleaned_alias.is_none() && normalized_tags.is_empty() {
+    if cleaned_alias.is_none() && normalized_tags.is_empty() && !entry.starred {
         return;
     }
 
     let key = format!("{}:{}", entry.tool, entry.id);
     let sess_meta = meta.sessions.entry(key).or_default();
+
+    if entry.starred {
+        sess_meta.starred = true;
+    }
 
     if let Some(alias) = cleaned_alias
         && sess_meta.alias.is_none()
@@ -1474,6 +1492,7 @@ mod tests {
         src_meta.set_alias(&mut sessions[0], Some("Parser Hotfix".to_string()));
         src_meta.create_and_assign_tag(&mut sessions[0], "backend", TagColor::Red);
         src_meta.create_and_assign_tag(&mut sessions[3], "export", TagColor::Magenta);
+        src_meta.toggle_star(&mut sessions[1]);
 
         let refs: Vec<&Session> = sessions.iter().collect();
         let exp = export_sessions(&refs, &src_meta, &zip_path).unwrap();
@@ -1489,6 +1508,7 @@ mod tests {
             crate::meta::SessionMeta {
                 alias: Some("Keep Existing Alias".to_string()),
                 tags: vec!["local".to_string()],
+                starred: false,
             },
         );
 
@@ -1517,6 +1537,7 @@ mod tests {
             dst_meta.sessions["claude:claude-111"].tags,
             vec!["backend", "local"]
         );
+        assert!(dst_meta.sessions["codex:codex-222"].starred);
 
         // CRITICAL: ~/.gemini must NEVER be created or written to!
         assert!(!dst_home.path().join(".gemini").exists());

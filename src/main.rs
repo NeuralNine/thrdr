@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long)]
     tag: Option<String>,
 
+    /// Show only starred sessions
+    #[arg(long)]
+    starred: bool,
+
     /// Print matches to stdout instead of opening the interactive TUI
     #[arg(short, long)]
     list: bool,
@@ -83,6 +87,8 @@ fn main() {
         let filters = Filters {
             tool: cli.tool,
             tag: initial_tag,
+            starred_only: cli.starred,
+            pin_starred: settings.pin_starred,
             include_subagents: settings.show_subagents,
             ..Filters::default()
         };
@@ -149,6 +155,8 @@ fn main() {
         let filters = Filters {
             time_range: settings.default_time_range,
             tag: initial_tag,
+            starred_only: cli.starred,
+            pin_starred: settings.pin_starred,
             include_subagents: settings.show_subagents,
             ..Filters::default()
         };
@@ -165,8 +173,9 @@ fn main() {
                 Some(b) => format!("  {b} "),
                 None => String::new(),
             };
+            let star_prefix = if s.starred { "★ " } else { "" };
             println!(
-                "{prefix}[{:<6}]  {}  {}  ({}){tags_suffix}",
+                "{prefix}[{:<6}]  {}  {star_prefix}{}  ({}){tags_suffix}",
                 s.tool,
                 s.display_date(),
                 s.title,
@@ -197,6 +206,7 @@ fn main() {
         initial_query: query,
         initial_tool,
         initial_tag,
+        initial_starred: cli.starred,
         meta,
         meta_path,
         settings,

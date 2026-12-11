@@ -71,6 +71,7 @@ pub struct Session {
     pub title_lc: String,
     pub tags: Vec<String>,
     pub tags_lc: Vec<String>,
+    pub starred: bool,
     pub cwd: Option<String>,
     pub cwd_lc: String,
     pub updated_at: Option<DateTime<Utc>>,
@@ -113,6 +114,7 @@ impl Session {
             title_lc,
             tags: Vec::new(),
             tags_lc: Vec::new(),
+            starred: false,
             cwd,
             cwd_lc,
             updated_at,
@@ -158,6 +160,10 @@ impl Session {
     pub fn set_tags(&mut self, tags: Vec<String>) {
         self.tags_lc = tags.iter().map(|t| t.to_lowercase()).collect();
         self.tags = tags;
+    }
+
+    pub fn set_starred(&mut self, starred: bool) {
+        self.starred = starred;
     }
 
     pub fn display_date(&self) -> String {
