@@ -2,6 +2,14 @@
 name = "thrdr"
 version = "0.1.0"
 edition = "2024"
+description = "A local TUI session finder and organizer for coding agents"
+license = "MIT"
+repository = "https://github.com/NeuralNine/thrdr"
+homepage = "https://github.com/NeuralNine/thrdr"
+readme = "README.md"
+keywords = ["tui", "cli", "ai", "coding-agent", "sessions"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["assets/*"]
 
 [dependencies]
 chrono = "0.4"
