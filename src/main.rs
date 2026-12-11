@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long)]
     tag: Option<String>,
 
+    /// Filter by group
+    #[arg(long)]
+    group: Option<String>,
+
     /// Show only starred sessions
     #[arg(long)]
     starred: bool,
@@ -80,6 +84,10 @@ fn main() {
     let query = cli.query.join(" ");
     let initial_tool = cli.tool.or(settings.default_tool);
     let initial_tag = cli.tag.as_deref().and_then(meta::normalize_tag);
+    let initial_group = cli
+        .group
+        .as_deref()
+        .and_then(|g| meta.find_group(g).or_else(|| meta::normalize_group(g)));
 
     if let Some(export_zip) = cli.export {
         let mut sessions = discover::load_all(&home, cli.tool, settings.show_subagents);
@@ -87,6 +95,7 @@ fn main() {
         let filters = Filters {
             tool: cli.tool,
             tag: initial_tag,
+            group: initial_group,
             starred_only: cli.starred,
             pin_starred: settings.pin_starred,
             include_subagents: settings.show_subagents,
@@ -155,6 +164,7 @@ fn main() {
         let filters = Filters {
             time_range: settings.default_time_range,
             tag: initial_tag,
+            group: initial_group,
             starred_only: cli.starred,
             pin_starred: settings.pin_starred,
             include_subagents: settings.show_subagents,
@@ -206,6 +216,7 @@ fn main() {
         initial_query: query,
         initial_tool,
         initial_tag,
+        initial_group,
         initial_starred: cli.starred,
         meta,
         meta_path,

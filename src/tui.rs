@@ -27,7 +27,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 
 use crate::discover;
-use crate::meta::{MetaStore, Settings, TagColor, normalize_tag};
+use crate::meta::{MetaStore, Settings, TagColor, normalize_group, normalize_tag};
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume::{self, LaunchAction};
 use crate::search::{self, Filters, MatchLoc, SearchHit};
@@ -40,6 +40,7 @@ pub struct RunOptions {
     pub initial_query: String,
     pub initial_tool: Option<Tool>,
     pub initial_tag: Option<String>,
+    pub initial_group: Option<String>,
     pub initial_starred: bool,
     pub meta: MetaStore,
     pub meta_path: PathBuf,
@@ -75,6 +76,7 @@ enum Focus {
     PreviewSearch,
     RenameModal,
     TagModal,
+    GroupModal,
     SettingsModal,
     ExportModal,
     ImportModal,
@@ -85,6 +87,13 @@ enum Focus {
 enum TagModalItem {
     Create(String),
     Existing(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupModalItem {
+    Create(String),
+    Existing(String),
+    Ungrouped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,6 +710,9 @@ struct App {
     tag_selected: usize,
     tag_scroll: usize,
     new_tag_color: TagColor,
+    group_input: String,
+    group_selected: usize,
+    group_scroll: usize,
     marked: HashSet<String>,
     export_input: TextInput,
     export_targets: Vec<usize>,
@@ -721,11 +733,16 @@ struct App {
 impl App {
     fn new(opts: RunOptions) -> Self {
         let include_subagents = opts.settings.show_subagents;
-        let folders = build_folder_list(&opts.sessions, include_subagents);
+        let folders = build_folder_list(
+            &opts.sessions,
+            include_subagents,
+            opts.initial_group.as_deref(),
+        );
         let filters = Filters {
             tool: opts.initial_tool,
             time_range: opts.settings.default_time_range,
             tag: opts.initial_tag,
+            group: opts.initial_group,
             starred_only: opts.initial_starred,
             pin_starred: opts.settings.pin_starred,
             include_subagents,
@@ -763,6 +780,9 @@ impl App {
             tag_selected: 0,
             tag_scroll: 0,
             new_tag_color,
+            group_input: String::new(),
+            group_selected: 0,
+            group_scroll: 0,
             marked: HashSet::new(),
             export_input: TextInput::default(),
             export_targets: Vec::new(),
@@ -814,11 +834,98 @@ impl App {
     }
 
     fn visible_total_sessions(&self) -> usize {
-        if self.filters.include_subagents {
-            self.sessions.len()
+        self.count_sessions_in_group(self.filters.group.as_deref())
+    }
+
+    fn count_sessions_in_group(&self, group: Option<&str>) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| {
+                (self.filters.include_subagents || !s.is_subagent())
+                    && match group {
+                        Some(target) => s
+                            .group
+                            .as_deref()
+                            .is_some_and(|g| g.eq_ignore_ascii_case(target)),
+                        None => true,
+                    }
+            })
+            .count()
+    }
+
+    fn rebuild_folders(&mut self) {
+        self.folders = build_folder_list(
+            &self.sessions,
+            self.filters.include_subagents,
+            self.filters.group.as_deref(),
+        );
+        if let Some(active_cwd) = &self.filters.cwd {
+            if let Some(pos) = self
+                .folders
+                .iter()
+                .position(|(cwd, _)| cwd.as_deref() == Some(active_cwd.as_str()))
+            {
+                self.folder_state.select(Some(pos));
+            } else {
+                self.filters.cwd = None;
+                self.folder_state.select(Some(0));
+            }
         } else {
-            self.sessions.iter().filter(|s| !s.is_subagent()).count()
+            self.folder_state.select(Some(0));
         }
+    }
+
+    fn group_tabs(&self) -> Vec<Option<String>> {
+        let mut tabs: Vec<Option<String>> = vec![None];
+        for g in self.meta.all_group_names() {
+            tabs.push(Some(g));
+        }
+        if let Some(active) = &self.filters.group
+            && !tabs
+                .iter()
+                .flatten()
+                .any(|g| g.eq_ignore_ascii_case(active))
+        {
+            tabs.push(Some(active.clone()));
+        }
+        tabs
+    }
+
+    fn has_group_tabs(&self) -> bool {
+        self.group_tabs().len() > 1
+    }
+
+    fn select_group_tab(&mut self, group: Option<String>) {
+        self.filters.group = group;
+        self.rebuild_folders();
+        self.refresh_hits();
+    }
+
+    fn step_group_tab(&mut self, delta: isize) {
+        let tabs = self.group_tabs();
+        if tabs.len() <= 1 {
+            return;
+        }
+        let cur = match &self.filters.group {
+            None => 0,
+            Some(active) => tabs
+                .iter()
+                .position(|t| {
+                    t.as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(active))
+                })
+                .unwrap_or(0),
+        };
+        let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.select_group_tab(tabs[next].clone());
+    }
+
+    fn jump_group_tab(&mut self, one_based: usize) {
+        let tabs = self.group_tabs();
+        if tabs.len() <= 1 || one_based == 0 || one_based > tabs.len() {
+            return;
+        }
+        self.select_group_tab(tabs[one_based - 1].clone());
     }
 
     fn toggle_subagents(&mut self) {
@@ -841,7 +948,7 @@ impl App {
             return;
         }
 
-        self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+        self.rebuild_folders();
         self.hits = search::search(&self.sessions, &self.query, &self.filters);
         self.selected = keep_key
             .and_then(|k| {
@@ -870,7 +977,7 @@ impl App {
                     .sort_by_key(|s| std::cmp::Reverse(s.updated_at));
                 self.subagents_loaded = true;
                 self.wrapped_preview = None;
-                self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+                self.rebuild_folders();
                 self.hits = search::search(&self.sessions, &self.query, &self.filters);
                 self.selected = keep_key
                     .and_then(|k| {
@@ -1041,6 +1148,23 @@ impl App {
             self.new_tag_color = TagColor::ALL[self.meta.tags.len() % TagColor::ALL.len()];
             self.focus = Focus::TagModal;
         }
+    }
+
+    fn open_group_modal(&mut self) {
+        self.group_input.clear();
+        self.group_scroll = 0;
+        let current = self
+            .selected_session_idx()
+            .and_then(|idx| self.sessions[idx].group.as_deref());
+        let items = self.group_modal_items();
+        self.group_selected = current
+            .and_then(|g| {
+                items.iter().position(|item| {
+                    matches!(item, GroupModalItem::Existing(name) if name.eq_ignore_ascii_case(g))
+                })
+            })
+            .unwrap_or(0);
+        self.focus = Focus::GroupModal;
     }
 
     fn enter_select_mode(&mut self) {
@@ -1258,7 +1382,7 @@ impl App {
         self.meta.apply_to_sessions(&mut sessions);
         self.sessions = sessions;
         self.wrapped_preview = None;
-        self.folders = build_folder_list(&self.sessions, self.filters.include_subagents);
+        self.rebuild_folders();
         self.refresh_hits();
     }
 
@@ -1296,6 +1420,50 @@ impl App {
         }
         let max = (len - 1) as isize;
         self.tag_selected = (self.tag_selected as isize + delta).clamp(0, max) as usize;
+    }
+
+    fn group_modal_items(&self) -> Vec<GroupModalItem> {
+        let filter = self.group_input.trim().to_lowercase();
+        let all_groups = self.meta.all_group_names();
+        let mut items = Vec::new();
+        if let Some(norm) = normalize_group(&self.group_input)
+            && !all_groups.iter().any(|g| g.eq_ignore_ascii_case(&norm))
+        {
+            items.push(GroupModalItem::Create(norm));
+        }
+        for name in all_groups {
+            if filter.is_empty() || name.to_lowercase().contains(&filter) {
+                items.push(GroupModalItem::Existing(name));
+            }
+        }
+        if filter.is_empty()
+            && self
+                .selected_session_idx()
+                .is_some_and(|idx| self.sessions[idx].group.is_some())
+        {
+            items.push(GroupModalItem::Ungrouped);
+        }
+        items
+    }
+
+    fn clamp_group_selection(&mut self) {
+        let len = self.group_modal_items().len();
+        if len == 0 {
+            self.group_selected = 0;
+            self.group_scroll = 0;
+        } else {
+            self.group_selected = self.group_selected.min(len - 1);
+            self.group_scroll = self.group_scroll.min(self.group_selected);
+        }
+    }
+
+    fn move_group_selection(&mut self, delta: isize) {
+        let len = self.group_modal_items().len();
+        if len == 0 {
+            return;
+        }
+        let max = (len - 1) as isize;
+        self.group_selected = (self.group_selected as isize + delta).clamp(0, max) as usize;
     }
 
     fn refresh_preview_matches(&mut self) {
@@ -1412,11 +1580,23 @@ impl App {
     }
 }
 
-fn build_folder_list(sessions: &[Session], include_subagents: bool) -> Vec<(Option<String>, usize)> {
+fn build_folder_list(
+    sessions: &[Session],
+    include_subagents: bool,
+    group: Option<&str>,
+) -> Vec<(Option<String>, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut total = 0usize;
     for s in sessions {
         if !include_subagents && s.is_subagent() {
+            continue;
+        }
+        if let Some(target) = group
+            && !s
+                .group
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(target))
+        {
             continue;
         }
         total += 1;
@@ -1549,6 +1729,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             handle_tag_key(app, key, ctrl, alt);
             return None;
         }
+        Focus::GroupModal => {
+            handle_group_key(app, key, ctrl, alt);
+            return None;
+        }
         Focus::SettingsModal => {
             handle_settings_key(app, key, ctrl, alt);
             return None;
@@ -1628,12 +1812,25 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             app.preview_scroll = app.preview_scroll.saturating_sub(10);
             return None;
         }
+        KeyCode::Left | KeyCode::Char('h' | 'H') if alt => {
+            app.step_group_tab(-1);
+            return None;
+        }
+        KeyCode::Right | KeyCode::Char('l' | 'L') if alt => {
+            app.step_group_tab(1);
+            return None;
+        }
+        KeyCode::Char(d @ '1'..='9') if alt => {
+            app.jump_group_tab((d as u8 - b'0') as usize);
+            return None;
+        }
         _ => {}
     }
 
     match app.focus {
         Focus::RenameModal
         | Focus::TagModal
+        | Focus::GroupModal
         | Focus::SettingsModal
         | Focus::ExportModal
         | Focus::ImportModal
@@ -1696,6 +1893,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
             KeyCode::Char('r') if ctrl => app.open_rename_modal(),
             KeyCode::Char('s') if ctrl => app.toggle_star(),
             KeyCode::Char('g') if ctrl => app.open_tag_modal(),
+            KeyCode::Char('g' | 'G') if alt => app.open_group_modal(),
             KeyCode::Char('e') if ctrl => app.enter_select_mode(),
             KeyCode::Char('o') if ctrl => app.open_settings_modal(),
             KeyCode::Char('x') if ctrl => app.open_open_with_modal(),
@@ -1716,7 +1914,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                     app.refresh_hits();
                 } else if app.filters.is_active() {
                     app.filters.clear();
-                    app.folder_state.select(Some(0));
+                    app.rebuild_folders();
                     app.refresh_hits();
                 } else {
                     return Some(None);
@@ -1986,17 +2184,156 @@ fn apply_selected_tag_item(app: &mut App) {
     }
 }
 
-fn render(frame: &mut Frame, app: &mut App) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
+fn handle_group_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
+    match key.code {
+        KeyCode::Esc => {
+            if !app.group_input.is_empty() {
+                app.group_input.clear();
+                app.group_selected = 0;
+                app.group_scroll = 0;
+            } else {
+                app.focus = Focus::Sessions;
+            }
+        }
+        KeyCode::Up => app.move_group_selection(-1),
+        KeyCode::Down => app.move_group_selection(1),
+        KeyCode::Char('k' | 'p') if ctrl => app.move_group_selection(-1),
+        KeyCode::Char('j' | 'n') if ctrl => app.move_group_selection(1),
+        KeyCode::Delete => delete_selected_group(app),
+        KeyCode::Char('d') if ctrl => delete_selected_group(app),
+        KeyCode::Enter => apply_selected_group_item(app),
+        KeyCode::Char('w' | 'u') if ctrl => {
+            app.group_input.clear();
+            app.group_selected = 0;
+            app.group_scroll = 0;
+        }
+        KeyCode::Backspace => {
+            if app.group_input.pop().is_some() {
+                app.group_selected = 0;
+                app.group_scroll = 0;
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            app.group_input.push(c);
+            app.group_selected = 0;
+            app.group_scroll = 0;
+        }
+        _ => {}
+    }
+}
 
-    render_search_bar(frame, app, outer[0]);
+fn delete_selected_group(app: &mut App) {
+    let items = app.group_modal_items();
+    let Some(GroupModalItem::Existing(name)) = items.get(app.group_selected) else {
+        return;
+    };
+    let name = name.clone();
+    let keep_idx = app.selected_session_idx();
+    app.meta.delete_group(&mut app.sessions, &name);
+    if app
+        .filters
+        .group
+        .as_deref()
+        .is_some_and(|g| g.eq_ignore_ascii_case(&name))
+    {
+        app.filters.group = None;
+    }
+    app.save_meta();
+    app.rebuild_folders();
+    app.clamp_group_selection();
+    if let Some(idx) = keep_idx {
+        app.refresh_hits_keep_selected(idx);
+    } else {
+        app.refresh_hits();
+    }
+}
+
+fn apply_selected_group_item(app: &mut App) {
+    let items = app.group_modal_items();
+    let Some(item) = items.get(app.group_selected).cloned() else {
+        return;
+    };
+    let selected_idx = app.selected_session_idx();
+    match item {
+        GroupModalItem::Create(name) => {
+            if let Some(idx) = selected_idx {
+                app.meta
+                    .create_and_assign_group(&mut app.sessions[idx], &name);
+            } else {
+                app.meta.ensure_group(&name);
+            }
+            app.save_meta();
+            app.group_input.clear();
+            app.rebuild_folders();
+            if let Some(idx) = selected_idx {
+                app.refresh_hits_keep_selected(idx);
+            } else {
+                app.refresh_hits();
+            }
+            app.focus = Focus::Sessions;
+        }
+        GroupModalItem::Existing(name) => {
+            if let Some(idx) = selected_idx {
+                let already = app.sessions[idx]
+                    .group
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&name));
+                if already {
+                    app.meta.set_group(&mut app.sessions[idx], None);
+                } else {
+                    app.meta.set_group(&mut app.sessions[idx], Some(&name));
+                }
+                app.save_meta();
+                app.rebuild_folders();
+                app.refresh_hits_keep_selected(idx);
+            } else {
+                app.select_group_tab(Some(name));
+            }
+            app.group_input.clear();
+            app.focus = Focus::Sessions;
+        }
+        GroupModalItem::Ungrouped => {
+            if let Some(idx) = selected_idx {
+                app.meta.set_group(&mut app.sessions[idx], None);
+                app.save_meta();
+                app.rebuild_folders();
+                app.refresh_hits_keep_selected(idx);
+            }
+            app.group_input.clear();
+            app.focus = Focus::Sessions;
+        }
+    }
+}
+
+fn render(frame: &mut Frame, app: &mut App) {
+    let show_tabs = app.has_group_tabs();
+    let (search_area, tabs_area, panes_area, footer_area) = if show_tabs {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Min(5),
+                Constraint::Length(1),
+            ])
+            .split(frame.area());
+        (outer[0], Some(outer[1]), outer[2], outer[3])
+    } else {
+        let outer = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(1),
+            ])
+            .split(frame.area());
+        (outer[0], None, outer[1], outer[2])
+    };
+
+    render_search_bar(frame, app, search_area);
+    if let Some(area) = tabs_area {
+        render_group_tabs(frame, app, area);
+    }
 
     if app.show_folders {
         let panes = Layout::default()
@@ -2006,7 +2343,7 @@ fn render(frame: &mut Frame, app: &mut App) {
                 Constraint::Percentage(36),
                 Constraint::Percentage(42),
             ])
-            .split(outer[1]);
+            .split(panes_area);
         render_folders(frame, app, panes[0]);
         render_sessions(frame, app, panes[1]);
         render_preview(frame, app, panes[2]);
@@ -2014,22 +2351,129 @@ fn render(frame: &mut Frame, app: &mut App) {
         let panes = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-            .split(outer[1]);
+            .split(panes_area);
         render_sessions(frame, app, panes[0]);
         render_preview(frame, app, panes[1]);
     }
 
-    render_footer(frame, app, outer[2]);
+    render_footer(frame, app, footer_area);
 
     match app.focus {
         Focus::RenameModal => render_rename_modal(frame, app),
         Focus::TagModal => render_tag_modal(frame, app),
+        Focus::GroupModal => render_group_modal(frame, app),
         Focus::SettingsModal => render_settings_modal(frame, app),
         Focus::ExportModal => render_export_modal(frame, app),
         Focus::ImportModal => render_import_modal(frame, app),
         Focus::OpenWithModal => render_open_with_modal(frame, app),
         _ => {}
     }
+}
+
+fn render_group_tabs(frame: &mut Frame, app: &App, area: Rect) {
+    let tabs = app.group_tabs();
+    if tabs.len() <= 1 || area.width == 0 {
+        return;
+    }
+    let active_idx = match &app.filters.group {
+        None => 0,
+        Some(active) => tabs
+            .iter()
+            .position(|t| {
+                t.as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(active))
+            })
+            .unwrap_or(0),
+    };
+
+    struct TabEntry {
+        label: String,
+        count: usize,
+        active: bool,
+        width: usize,
+    }
+
+    let entries: Vec<TabEntry> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let label = group.as_deref().unwrap_or("All").to_string();
+            let count = app.count_sessions_in_group(group.as_deref());
+            let count_str = count.to_string();
+            // Active pill: " <label> <count> ", inactive: " <label> <count> "
+            let width = 1 + display_width(&label) + 1 + display_width(&count_str) + 1;
+            TabEntry {
+                label,
+                count,
+                active: i == active_idx,
+                width,
+            }
+        })
+        .collect();
+
+    let max_w = area.width as usize;
+    let total_w: usize =
+        1 + entries.iter().map(|e| e.width).sum::<usize>() + entries.len().saturating_sub(1);
+
+    let (start_idx, end_idx) = if total_w <= max_w {
+        (0, entries.len())
+    } else {
+        // Keep the active tab in view, expanding symmetrically within available width.
+        let avail = max_w.saturating_sub(4);
+        let mut s = active_idx;
+        let mut e = active_idx + 1;
+        let mut used = entries[active_idx].width;
+        loop {
+            let mut grew = false;
+            if e < entries.len() && used + 1 + entries[e].width <= avail {
+                used += 1 + entries[e].width;
+                e += 1;
+                grew = true;
+            }
+            if s > 0 && used + 1 + entries[s - 1].width <= avail {
+                used += 1 + entries[s - 1].width;
+                s -= 1;
+                grew = true;
+            }
+            if !grew {
+                break;
+            }
+        }
+        (s, e)
+    };
+
+    let mut spans = vec![Span::raw(" ")];
+    if start_idx > 0 {
+        spans.push(Span::styled("‹ ", Style::default().fg(COL_DIM)));
+    }
+    for (offset, entry) in entries[start_idx..end_idx].iter().enumerate() {
+        if offset > 0 {
+            spans.push(Span::raw(" "));
+        }
+        if entry.active {
+            spans.push(Span::styled(
+                format!(" {} {} ", entry.label, entry.count),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COL_ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {} ", entry.label),
+                Style::default().fg(COL_MUTED).bg(COL_BAR_BG),
+            ));
+            spans.push(Span::styled(
+                format!("{} ", entry.count),
+                Style::default().fg(COL_DIM).bg(COL_BAR_BG),
+            ));
+        }
+    }
+    if end_idx < entries.len() {
+        spans.push(Span::styled(" ›", Style::default().fg(COL_DIM)));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
@@ -2370,6 +2814,19 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         line2.push(Span::styled(tool_name, dot));
         line2.push(Span::styled(" · ", dim));
         sub_prefix_w += tool_w + 3;
+
+        if app.filters.group.is_none()
+            && let Some(grp) = &s.group
+        {
+            let grp_disp = truncate_width(grp, 14);
+            let grp_w = display_width(&grp_disp);
+            line2.push(Span::styled(
+                grp_disp,
+                apply_bg(Style::default().fg(COL_ACCENT), bg),
+            ));
+            line2.push(Span::styled(" · ", dim));
+            sub_prefix_w += grp_w + 3;
+        }
         let sub_budget = inner_w.saturating_sub(sub_prefix_w);
 
         let used_sub_w = if let Some(snippet) = &hit.snippet {
@@ -2564,9 +3021,14 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
             .add_modifier(Modifier::BOLD),
     ));
 
-    // Header Line 2: Dir + date
+    // Header Line 2: Dir + date + optional group
     let date_str = s.display_date();
-    let cwd_budget = inner_w.saturating_sub(date_str.chars().count() + 8);
+    let grp_suffix_w = s
+        .group
+        .as_deref()
+        .map(|g| 5 + display_width(g).min(18))
+        .unwrap_or(0);
+    let cwd_budget = inner_w.saturating_sub(date_str.chars().count() + grp_suffix_w + 8);
     let cwd_display = truncate_chars(&s.short_cwd(Some(&app.home)), cwd_budget);
     let mut header_line2 = vec![Span::styled("dir ", dim)];
     header_line2.extend(highlight_spans(
@@ -2578,6 +3040,13 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     ));
     header_line2.push(Span::styled("  ·  ", dim));
     header_line2.push(Span::styled(date_str, dim));
+    if let Some(grp) = &s.group {
+        header_line2.push(Span::styled("  ·  ", dim));
+        header_line2.push(Span::styled(
+            truncate_width(grp, 18),
+            Style::default().fg(COL_ACCENT),
+        ));
+    }
 
     let mut header_lines = vec![Line::from(header_line1), Line::from(header_line2)];
 
@@ -2884,6 +3353,12 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("↑↓", "select"),
             ("⏎/Space", "toggle"),
             ("←→", "color"),
+            ("^D", "delete"),
+            ("Esc", "done"),
+        ],
+        Focus::GroupModal => &[
+            ("↑↓", "select"),
+            ("⏎", "assign"),
             ("^D", "delete"),
             ("Esc", "done"),
         ],
@@ -3643,6 +4118,197 @@ fn render_tag_modal(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn render_group_modal(frame: &mut Frame, app: &mut App) {
+    let items = app.group_modal_items();
+    let max_list_rows = frame.area().height.saturating_sub(10).clamp(1, 8) as usize;
+    let visible_rows = items.len().clamp(1, max_list_rows);
+    let height = (visible_rows + 6) as u16;
+    let width = frame.area().width.saturating_sub(4).clamp(36, 54);
+    let popup = centered_rect(width, height, frame.area());
+
+    let title = Line::from(vec![Span::styled(
+        " Groups ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )]);
+    let block = pane_block(title, true);
+    let inner = block.inner(popup);
+    let inner_w = inner.width as usize;
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+
+    let input_budget = inner_w.saturating_sub(3);
+    let mut input_line = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(COL_ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.group_input.is_empty() {
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        input_line.push(Span::styled(
+            truncate_width("add or select group…", input_budget),
+            Style::default().fg(COL_DIM),
+        ));
+    } else {
+        let visible = tail_width(&app.group_input, input_budget);
+        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
+        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+    }
+
+    let divider = Line::from(Span::styled(
+        "─".repeat(inner_w),
+        Style::default().fg(COL_BORDER),
+    ));
+
+    let mut lines = Vec::with_capacity(visible_rows + 4);
+    lines.push(Line::from(input_line));
+    lines.push(divider.clone());
+
+    let current_group = app
+        .selected_session_idx()
+        .and_then(|idx| app.sessions[idx].group.clone());
+
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Type a group name and press ⏎",
+            Style::default().fg(COL_DIM),
+        )));
+    } else {
+        app.group_selected = app.group_selected.min(items.len() - 1);
+        if app.group_selected < app.group_scroll {
+            app.group_scroll = app.group_selected;
+        } else if app.group_selected >= app.group_scroll + visible_rows {
+            app.group_scroll = app.group_selected + 1 - visible_rows;
+        }
+
+        let start = app.group_scroll;
+        let end = (start + visible_rows).min(items.len());
+
+        for (offset, item) in items[start..end].iter().enumerate() {
+            let row_idx = start + offset;
+            let is_sel = row_idx == app.group_selected;
+            let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+            let bg_fill = apply_bg(Style::default(), bg);
+            let marker = if is_sel {
+                Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
+            } else {
+                Span::raw(" ")
+            };
+
+            let mut row_spans = vec![marker];
+            let (left_w, right_span) = match item {
+                GroupModalItem::Create(name) => {
+                    let label = truncate_width(name, inner_w.saturating_sub(14));
+                    let w = 3 + display_width(&label);
+                    row_spans.push(Span::styled(
+                        " + ",
+                        apply_bg(
+                            Style::default()
+                                .fg(COL_ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                            bg,
+                        ),
+                    ));
+                    row_spans.push(Span::styled(
+                        label,
+                        apply_bg(
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                            bg,
+                        ),
+                    ));
+                    let right = Span::styled(
+                        " new ",
+                        apply_bg(Style::default().fg(COL_ACCENT), bg),
+                    );
+                    (w, Some(right))
+                }
+                GroupModalItem::Existing(name) => {
+                    let assigned = current_group
+                        .as_deref()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(name));
+                    let count_str = format!(" {} ", app.count_sessions_in_group(Some(name)));
+                    let count_w = display_width(&count_str);
+                    let label = truncate_width(name, inner_w.saturating_sub(6 + count_w));
+                    let w = 3 + display_width(&label);
+                    if assigned {
+                        row_spans.push(Span::styled(
+                            " ✓ ",
+                            apply_bg(
+                                Style::default()
+                                    .fg(COL_ASSISTANT)
+                                    .add_modifier(Modifier::BOLD),
+                                bg,
+                            ),
+                        ));
+                        row_spans.push(Span::styled(
+                            label,
+                            apply_bg(
+                                Style::default()
+                                    .fg(Color::White)
+                                    .add_modifier(Modifier::BOLD),
+                                bg,
+                            ),
+                        ));
+                    } else {
+                        row_spans.push(Span::styled("   ", bg_fill));
+                        row_spans.push(Span::styled(
+                            label,
+                            apply_bg(
+                                Style::default().fg(if is_sel { Color::White } else { COL_MUTED }),
+                                bg,
+                            ),
+                        ));
+                    }
+                    let right = Span::styled(count_str, apply_bg(Style::default().fg(COL_DIM), bg));
+                    (w, Some(right))
+                }
+                GroupModalItem::Ungrouped => {
+                    let label = "Remove from group";
+                    let w = 3 + display_width(label);
+                    row_spans.push(Span::styled(" × ", apply_bg(Style::default().fg(COL_DIM), bg)));
+                    row_spans.push(Span::styled(
+                        label,
+                        apply_bg(
+                            Style::default().fg(if is_sel { COL_MUTED } else { COL_DIM }),
+                            bg,
+                        ),
+                    ));
+                    (w, None)
+                }
+            };
+
+            let right_w = right_span
+                .as_ref()
+                .map(|sp| display_width(&sp.content))
+                .unwrap_or(0);
+            let pad = inner_w.saturating_sub(1 + left_w + right_w);
+            if pad > 0 {
+                row_spans.push(Span::styled(" ".repeat(pad), bg_fill));
+            }
+            if let Some(right) = right_span {
+                row_spans.push(right);
+            }
+            lines.push(Line::from(row_spans));
+        }
+    }
+
+    lines.push(divider);
+    let hint_pairs: &[(&str, &str)] = match items.get(app.group_selected) {
+        Some(GroupModalItem::Create(_)) => &[("⏎", "create"), ("Esc", "clear")],
+        Some(GroupModalItem::Existing(_)) => &[("⏎", "assign"), ("^D", "delete"), ("Esc", "done")],
+        Some(GroupModalItem::Ungrouped) => &[("⏎", "remove"), ("Esc", "done")],
+        None => &[("⏎", "create"), ("Esc", "close")],
+    };
+    lines.push(Line::from(hint_spans(hint_pairs)));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn color_swatch_spans(active: TagColor, bg: Option<Color>) -> Vec<Span<'static>> {
     let mut spans = Vec::with_capacity(TagColor::ALL.len() * 3);
     let bracket_style = apply_bg(Style::default().fg(COL_MUTED), bg);
@@ -4077,6 +4743,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_group: None,
             initial_starred: false,
             meta: MetaStore::default(),
             meta_path,
@@ -4255,6 +4922,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_group: None,
             initial_starred: false,
             meta: MetaStore::default(),
             meta_path: src_home.join(".local/share/thrdr/meta.json"),
@@ -4318,6 +4986,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_group: None,
             initial_starred: false,
             meta: MetaStore::default(),
             meta_path: dst_home.join(".local/share/thrdr/meta.json"),
@@ -4401,6 +5070,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_group: None,
             initial_starred: false,
             meta: MetaStore::default(),
             meta_path: home.join(".local/share/thrdr/meta.json"),
@@ -4675,6 +5345,7 @@ mod tests {
             initial_query: String::new(),
             initial_tool: None,
             initial_tag: None,
+            initial_group: None,
             initial_starred: false,
             meta: MetaStore::default(),
             meta_path: meta_path.clone(),
@@ -4736,6 +5407,124 @@ mod tests {
         // Metadata persisted star state on disk.
         let reloaded_meta = MetaStore::load(&meta_path);
         assert!(reloaded_meta.sessions["claude:old-1"].starred);
+
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&settings_path);
+    }
+
+    #[test]
+    fn groups_modal_and_workspace_tabs_flow() {
+        let now = chrono::Utc::now();
+        let s1 = Session::new(
+            "g-1".to_string(),
+            Tool::Claude,
+            "Quarterly taxes".to_string(),
+            Some("/tmp/biz".to_string()),
+            Some(now),
+            PathBuf::from("/tmp/g1.jsonl"),
+            vec![PreviewMessage {
+                is_user: true,
+                text: "invoice planning".to_string(),
+            }],
+        );
+        let s2 = Session::new(
+            "g-2".to_string(),
+            Tool::Codex,
+            "YouTube outline".to_string(),
+            Some("/tmp/nn".to_string()),
+            Some(now - chrono::Duration::hours(1)),
+            PathBuf::from("/tmp/g2.jsonl"),
+            vec![PreviewMessage {
+                is_user: true,
+                text: "local ai script".to_string(),
+            }],
+        );
+
+        let meta_path = std::env::temp_dir().join(format!(
+            "thrdr-test-grp-meta-{}.json",
+            std::process::id()
+        ));
+        let settings_path = std::env::temp_dir().join(format!(
+            "thrdr-test-grp-cfg-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&settings_path);
+
+        let mut app = App::new(RunOptions {
+            sessions: vec![s1, s2],
+            home: PathBuf::from("/tmp"),
+            initial_query: String::new(),
+            initial_tool: None,
+            initial_tag: None,
+            initial_group: None,
+            initial_starred: false,
+            meta: MetaStore::default(),
+            meta_path: meta_path.clone(),
+            settings: Settings::default(),
+            settings_path: settings_path.clone(),
+        });
+
+        assert!(!app.has_group_tabs());
+
+        // Open Groups modal with Alt+g, create "business", and assign to first session.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        assert_eq!(app.focus, Focus::GroupModal);
+        for c in "business".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::Sessions);
+        assert_eq!(app.sessions[0].group.as_deref(), Some("business"));
+        assert!(app.has_group_tabs());
+
+        // Move to second session and create "neuralnine".
+        handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        for c in "neuralnine".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sessions[1].group.as_deref(), Some("neuralnine"));
+
+        // Switch to "business" tab via Alt+Right (or Alt+2) -> only g-1 visible, folders scoped.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.filters.group.as_deref(), Some("business"));
+        assert_eq!(app.hits.len(), 1);
+        assert_eq!(app.sessions[app.hits[0].index].id, "g-1");
+        assert_eq!(app.folders.len(), 2); // All folders + /tmp/biz only
+
+        // Search works cleanly inside the active group tab.
+        for c in "invoice".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.hits.len(), 1);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.query.is_empty());
+
+        // Alt+3 jumps directly to "neuralnine" tab.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.filters.group.as_deref(), Some("neuralnine"));
+        assert_eq!(app.hits.len(), 1);
+        assert_eq!(app.sessions[app.hits[0].index].id, "g-2");
+
+        // Render tab strip cleanly.
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("All 2"));
+        assert!(rendered.contains("business 1"));
+        assert!(rendered.contains("neuralnine 1"));
+
+        // Alt+1 returns to All tab, then delete "business" group via Ctrl+D in GroupModal.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert!(app.filters.group.is_none());
+        assert_eq!(app.hits.len(), 2);
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.meta.all_group_names(), vec!["neuralnine"]);
+        assert!(app.sessions[0].group.is_none());
 
         let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&settings_path);

@@ -124,21 +124,25 @@ pub struct SessionMeta {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub starred: bool,
 }
 
 impl SessionMeta {
     pub fn is_empty(&self) -> bool {
-        self.alias.is_none() && self.tags.is_empty() && !self.starred
+        self.alias.is_none() && self.tags.is_empty() && self.group.is_none() && !self.starred
     }
 }
 
-/// Local thrdr-only metadata (aliases, colored tags, stars). Never touches agent session files.
+/// Local thrdr-only metadata (aliases, colored tags, groups, stars). Never touches agent session files.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetaStore {
     #[serde(default)]
     pub tags: BTreeMap<String, TagColor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub sessions: BTreeMap<String, SessionMeta>,
 }
@@ -178,15 +182,36 @@ impl MetaStore {
         self.tags.keys().cloned().collect()
     }
 
-    /// Apply stored aliases, tags, and star flags onto discovered sessions.
+    pub fn all_group_names(&self) -> Vec<String> {
+        let mut out = self.groups.clone();
+        for meta in self.sessions.values() {
+            if let Some(g) = &meta.group
+                && !out.iter().any(|existing| existing.eq_ignore_ascii_case(g))
+            {
+                out.push(g.clone());
+            }
+        }
+        out
+    }
+
+    pub fn find_group(&self, name: &str) -> Option<String> {
+        let norm = normalize_group(name)?;
+        self.all_group_names()
+            .into_iter()
+            .find(|g| g.eq_ignore_ascii_case(&norm))
+    }
+
+    /// Apply stored aliases, tags, groups, and star flags onto discovered sessions.
     pub fn apply_to_sessions(&self, sessions: &mut [Session]) {
         for s in sessions {
             let key = s.storage_key();
             if let Some(meta) = self.sessions.get(&key) {
                 s.set_alias(meta.alias.clone());
                 s.set_tags(meta.tags.clone());
+                s.set_group(meta.group.clone());
                 s.set_starred(meta.starred);
             } else {
+                s.set_group(None);
                 s.set_starred(false);
             }
         }
@@ -280,6 +305,83 @@ impl MetaStore {
                 s.set_tags(updated);
             }
         }
+    }
+
+    /// Ensure a group exists in the registry (case-insensitive) and return its canonical name.
+    pub fn ensure_group(&mut self, raw_name: &str) -> Option<String> {
+        let name = normalize_group(raw_name)?;
+        if let Some(existing) = self
+            .groups
+            .iter()
+            .find(|g| g.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            return Some(existing);
+        }
+        self.groups.push(name.clone());
+        Some(name)
+    }
+
+    /// Create a group (if new) and assign `session` to it.
+    pub fn create_and_assign_group(
+        &mut self,
+        session: &mut Session,
+        raw_name: &str,
+    ) -> Option<String> {
+        let canonical = self.ensure_group(raw_name)?;
+        self.set_group(session, Some(&canonical));
+        Some(canonical)
+    }
+
+    /// Assign or clear a session's group.
+    pub fn set_group(&mut self, session: &mut Session, group: Option<&str>) {
+        let canonical = group.and_then(|g| self.ensure_group(g));
+        let key = session.storage_key();
+        let entry = self.sessions.entry(key.clone()).or_default();
+        entry.group = canonical.clone();
+        if entry.is_empty() {
+            self.sessions.remove(&key);
+        }
+        session.set_group(canonical);
+    }
+
+    /// Delete a group from the registry and ungroup any sessions assigned to it.
+    pub fn delete_group(&mut self, sessions: &mut [Session], name: &str) {
+        self.groups.retain(|g| !g.eq_ignore_ascii_case(name));
+        self.sessions.retain(|_, meta| {
+            if meta
+                .group
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(name))
+            {
+                meta.group = None;
+            }
+            !meta.is_empty()
+        });
+        for s in sessions {
+            if s.group
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(name))
+            {
+                s.set_group(None);
+            }
+        }
+    }
+}
+
+pub fn normalize_group(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let collapsed = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
     }
 }
 
@@ -382,5 +484,38 @@ mod tests {
         assert!(!store.toggle_star(&mut list[0]));
         assert!(!list[0].starred);
         assert!(store.sessions.is_empty());
+    }
+
+    #[test]
+    fn creates_assigns_and_deletes_groups() {
+        let mut store = MetaStore::default();
+        let mut s = dummy_session();
+
+        let g = store
+            .create_and_assign_group(&mut s, "  Neural   Nine ")
+            .unwrap();
+        assert_eq!(g, "Neural Nine");
+        assert_eq!(s.group.as_deref(), Some("Neural Nine"));
+        assert_eq!(store.all_group_names(), vec!["Neural Nine"]);
+
+        // Case-insensitive match reuses canonical name without duplicating.
+        let g2 = store
+            .create_and_assign_group(&mut s, "neural nine")
+            .unwrap();
+        assert_eq!(g2, "Neural Nine");
+        assert_eq!(store.all_group_names().len(), 1);
+
+        // Clearing group prunes empty SessionMeta while keeping group in registry.
+        store.set_group(&mut s, None);
+        assert!(s.group.is_none());
+        assert!(store.sessions.is_empty());
+        assert_eq!(store.all_group_names(), vec!["Neural Nine"]);
+
+        store.set_group(&mut s, Some("Neural Nine"));
+        let mut list = vec![s];
+        store.delete_group(&mut list, "neural nine");
+        assert!(store.groups.is_empty());
+        assert!(store.sessions.is_empty());
+        assert!(list[0].group.is_none());
     }
 }

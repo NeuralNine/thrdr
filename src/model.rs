@@ -71,6 +71,8 @@ pub struct Session {
     pub title_lc: String,
     pub tags: Vec<String>,
     pub tags_lc: Vec<String>,
+    pub group: Option<String>,
+    pub group_lc: String,
     pub starred: bool,
     pub cwd: Option<String>,
     pub cwd_lc: String,
@@ -114,6 +116,8 @@ impl Session {
             title_lc,
             tags: Vec::new(),
             tags_lc: Vec::new(),
+            group: None,
+            group_lc: String::new(),
             starred: false,
             cwd,
             cwd_lc,
@@ -160,6 +164,11 @@ impl Session {
     pub fn set_tags(&mut self, tags: Vec<String>) {
         self.tags_lc = tags.iter().map(|t| t.to_lowercase()).collect();
         self.tags = tags;
+    }
+
+    pub fn set_group(&mut self, group: Option<String>) {
+        self.group_lc = group.as_deref().unwrap_or("").to_lowercase();
+        self.group = group;
     }
 
     pub fn set_starred(&mut self, starred: bool) {

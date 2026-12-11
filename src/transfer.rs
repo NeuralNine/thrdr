@@ -10,7 +10,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{MetaStore, TagColor, normalize_tag};
+use crate::meta::{MetaStore, TagColor, normalize_group, normalize_tag};
 use crate::model::{Session, Tool};
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -43,6 +43,8 @@ pub struct ExportManifest {
     pub exported_at: String,
     #[serde(default)]
     pub tags: BTreeMap<String, TagColor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub sessions: Vec<ExportedSession>,
 }
@@ -61,6 +63,8 @@ pub struct ExportedSession {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +375,7 @@ pub fn export_sessions(
     let now = Utc::now();
     let mut zip = ZipWriter::new(now);
     let mut manifest_tags: BTreeMap<String, TagColor> = BTreeMap::new();
+    let mut manifest_groups: Vec<String> = Vec::new();
     let mut exported_sessions: Vec<ExportedSession> = Vec::with_capacity(sessions.len());
     let mut used_folders: HashSet<(Tool, String)> = HashSet::new();
 
@@ -441,6 +446,17 @@ pub fn export_sessions(
                 .or_insert_with(|| meta.tag_color(t));
         }
 
+        let group = meta
+            .sessions
+            .get(&key)
+            .and_then(|m| m.group.clone())
+            .or_else(|| session.group.clone());
+        if let Some(g) = &group
+            && !manifest_groups.iter().any(|x| x.eq_ignore_ascii_case(g))
+        {
+            manifest_groups.push(g.clone());
+        }
+
         let starred = meta
             .sessions
             .get(&key)
@@ -459,6 +475,7 @@ pub fn export_sessions(
             original_title: session.original_title.clone(),
             alias,
             tags,
+            group,
             starred,
             cwd: session.cwd.clone(),
             updated_at,
@@ -472,6 +489,7 @@ pub fn export_sessions(
         version: MANIFEST_VERSION,
         exported_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         tags: manifest_tags,
+        groups: manifest_groups,
         sessions: exported_sessions,
     };
     let manifest_json = serde_json::to_vec_pretty(&manifest)
@@ -529,6 +547,9 @@ pub fn import_archive(
         if let Some(name) = normalize_tag(raw_name) {
             meta.tags.entry(name).or_insert(*color);
         }
+    }
+    for raw_group in &manifest.groups {
+        meta.ensure_group(raw_group);
     }
 
     for entry in &manifest.sessions {
@@ -767,15 +788,28 @@ fn merge_session_meta(
         .filter_map(|t| normalize_tag(t))
         .collect();
 
-    if cleaned_alias.is_none() && normalized_tags.is_empty() && !entry.starred {
+    let normalized_group = entry.group.as_deref().and_then(normalize_group);
+
+    if cleaned_alias.is_none()
+        && normalized_tags.is_empty()
+        && normalized_group.is_none()
+        && !entry.starred
+    {
         return;
     }
+
+    let canonical_group = normalized_group.and_then(|g| meta.ensure_group(&g));
 
     let key = format!("{}:{}", entry.tool, entry.id);
     let sess_meta = meta.sessions.entry(key).or_default();
 
     if entry.starred {
         sess_meta.starred = true;
+    }
+    if let Some(group) = canonical_group
+        && sess_meta.group.is_none()
+    {
+        sess_meta.group = Some(group);
     }
 
     if let Some(alias) = cleaned_alias
@@ -1492,6 +1526,7 @@ mod tests {
         src_meta.set_alias(&mut sessions[0], Some("Parser Hotfix".to_string()));
         src_meta.create_and_assign_tag(&mut sessions[0], "backend", TagColor::Red);
         src_meta.create_and_assign_tag(&mut sessions[3], "export", TagColor::Magenta);
+        src_meta.create_and_assign_group(&mut sessions[2], "Business");
         src_meta.toggle_star(&mut sessions[1]);
 
         let refs: Vec<&Session> = sessions.iter().collect();
@@ -1508,6 +1543,7 @@ mod tests {
             crate::meta::SessionMeta {
                 alias: Some("Keep Existing Alias".to_string()),
                 tags: vec!["local".to_string()],
+                group: None,
                 starred: false,
             },
         );
@@ -1538,6 +1574,11 @@ mod tests {
             vec!["backend", "local"]
         );
         assert!(dst_meta.sessions["codex:codex-222"].starred);
+        assert_eq!(
+            dst_meta.sessions["omp:omp-333"].group.as_deref(),
+            Some("Business")
+        );
+        assert_eq!(dst_meta.all_group_names(), vec!["Business"]);
 
         // CRITICAL: ~/.gemini must NEVER be created or written to!
         assert!(!dst_home.path().join(".gemini").exists());

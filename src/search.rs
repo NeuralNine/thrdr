@@ -62,6 +62,7 @@ pub struct Filters {
     pub time_range: TimeRange,
     pub cwd: Option<String>,
     pub tag: Option<String>,
+    pub group: Option<String>,
     pub starred_only: bool,
     pub pin_starred: bool,
     pub include_subagents: bool,
@@ -73,6 +74,7 @@ impl Filters {
             || self.time_range != TimeRange::All
             || self.cwd.is_some()
             || self.tag.is_some()
+            || self.group.is_some()
             || self.starred_only
     }
 
@@ -81,6 +83,7 @@ impl Filters {
         self.time_range = TimeRange::All;
         self.cwd = None;
         self.tag = None;
+        self.group = None;
         self.starred_only = false;
     }
 }
@@ -130,6 +133,14 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
         }
         if let Some(target_tag) = &filters.tag
             && !session.tags.iter().any(|t| t == target_tag)
+        {
+            continue;
+        }
+        if let Some(target_group) = &filters.group
+            && !session
+                .group
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(target_group))
         {
             continue;
         }
@@ -183,6 +194,8 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             let tag_needle = term.trim_start_matches('#');
             let in_tags = !tag_needle.is_empty()
                 && session.tags_lc.iter().any(|t| t.contains(tag_needle));
+            let in_group = !session.group_lc.is_empty()
+                && session.group_lc.contains(term.as_str());
             let in_meta = tool_lc.contains(term.as_str()) || id_lc.contains(term.as_str());
             let in_body = body_lc.contains(term.as_str());
 
@@ -191,6 +204,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
                 || cwd_exact
                 || cwd_fuzzy.is_some()
                 || in_tags
+                || in_group
                 || in_meta
                 || in_body)
             {
@@ -203,7 +217,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             } else if let Some(fs) = title_fuzzy {
                 score += 10 + fs.min(15);
             }
-            if in_tags {
+            if in_tags || in_group {
                 score += 25;
             }
             if cwd_exact {
@@ -216,7 +230,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
             }
             if in_body {
                 score += 3;
-                if !title_exact && title_fuzzy.is_none() && !in_tags {
+                if !title_exact && title_fuzzy.is_none() && !in_tags && !in_group {
                     matched_in_body_only = true;
                 }
             }
@@ -593,5 +607,29 @@ mod tests {
             .map(|h| sessions[h.index].id.as_str())
             .collect();
         assert_eq!(only_ids, vec!["s3", "s1"]);
+    }
+
+    #[test]
+    fn filters_and_searches_by_group() {
+        let mut s1 = sample_session("1", "Invoice draft", "taxes");
+        s1.set_group(Some("Business".to_string()));
+        let mut s2 = sample_session("2", "Video script", "youtube");
+        s2.set_group(Some("NeuralNine".to_string()));
+        let s3 = sample_session("3", "Misc notes", "general");
+        let sessions = vec![s1, s2, s3];
+
+        let biz = Filters {
+            group: Some("business".to_string()),
+            ..Filters::default()
+        };
+        assert!(biz.is_active());
+        let hits = search(&sessions, "", &biz);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(sessions[hits[0].index].id, "1");
+
+        // Searching by group name from All view also matches.
+        let q_hits = search(&sessions, "neuralnine", &Filters::default());
+        assert_eq!(q_hits.len(), 1);
+        assert_eq!(sessions[q_hits[0].index].id, "2");
     }
 }
