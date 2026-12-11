@@ -11,12 +11,31 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Padding, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState,
+};
 use ratatui::{Frame, Terminal};
 
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume;
 use crate::search::{self, Filters, MatchLoc, SearchHit};
+
+// Muted, terminal-theme-friendly palette (works well across dark themes).
+const COL_BORDER: Color = Color::Indexed(239);
+const COL_BORDER_FOCUS: Color = Color::Indexed(75);
+const COL_DIM: Color = Color::Indexed(243);
+const COL_MUTED: Color = Color::Indexed(248);
+const COL_SEL_BG: Color = Color::Indexed(236);
+const COL_CODE_BG: Color = Color::Indexed(234);
+const COL_CODE_FG: Color = Color::Indexed(189);
+const COL_HEADING: Color = Color::Indexed(117);
+const COL_QUOTE: Color = Color::Indexed(246);
+const COL_ACCENT: Color = Color::Indexed(75);
+const COL_MATCH_BG: Color = Color::Indexed(160);
+const COL_USER: Color = Color::Indexed(81);
+const COL_ASSISTANT: Color = Color::Indexed(114);
+const COL_BAR_BG: Color = Color::Indexed(235);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -29,8 +48,19 @@ enum Focus {
 enum RowKind {
     RoleUser,
     RoleAssistant,
+    Heading,
+    CodeFence,
+    Code,
+    Quote,
     Text,
     Blank,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InlineKind {
+    Normal,
+    Bold,
+    Code,
 }
 
 struct PreviewRow {
@@ -40,7 +70,7 @@ struct PreviewRow {
 }
 
 /// Pre-wrapped visual rows for one session at a specific pane width.
-/// Because each `PreviewRow` is exactly 1 terminal row, `loc` maps 1:1 to exact scroll rows.
+/// Row index `i` maps 1:1 to terminal row `i` so search jump scrolling stays exact.
 struct WrappedPreview {
     session_idx: usize,
     width: usize,
@@ -54,9 +84,9 @@ impl WrappedPreview {
 
         for (msg_idx, msg) in messages.iter().enumerate() {
             let (kind, label) = if msg.is_user {
-                (RowKind::RoleUser, "YOU")
+                (RowKind::RoleUser, "you")
             } else {
-                (RowKind::RoleAssistant, "ASSISTANT")
+                (RowKind::RoleAssistant, "assistant")
             };
             rows.push(PreviewRow {
                 kind,
@@ -64,10 +94,84 @@ impl WrappedPreview {
                 loc: None,
             });
 
+            let mut in_code_block = false;
             for (line_idx, orig_line) in msg.text.lines().enumerate() {
                 let loc = Some(MatchLoc { msg_idx, line_idx });
+                let trimmed = orig_line.trim_start();
+
+                if let Some(rest) = trimmed.strip_prefix("```") {
+                    in_code_block = !in_code_block;
+                    let lang = rest.trim();
+                    let label = if in_code_block && !lang.is_empty() {
+                        format!(" {lang} ")
+                    } else {
+                        String::new()
+                    };
+                    rows.push(PreviewRow {
+                        kind: RowKind::CodeFence,
+                        text: label,
+                        loc,
+                    });
+                    continue;
+                }
+
                 let clean = orig_line.replace('\t', "  ");
-                for chunk in wrap_text(&clean, wrap_w) {
+                if in_code_block {
+                    for chunk in wrap_text(&clean, wrap_w.saturating_sub(2).max(8)) {
+                        rows.push(PreviewRow {
+                            kind: RowKind::Code,
+                            text: chunk,
+                            loc,
+                        });
+                    }
+                    continue;
+                }
+
+                if trimmed.is_empty() {
+                    rows.push(PreviewRow {
+                        kind: RowKind::Blank,
+                        text: String::new(),
+                        loc,
+                    });
+                    continue;
+                }
+
+                // Markdown heading (# .. ####)
+                if let Some(heading) = strip_heading_prefix(trimmed) {
+                    for chunk in wrap_text(heading, wrap_w) {
+                        rows.push(PreviewRow {
+                            kind: RowKind::Heading,
+                            text: chunk,
+                            loc,
+                        });
+                    }
+                    continue;
+                }
+
+                // Blockquote (> ...)
+                if let Some(quote) = trimmed.strip_prefix("> ") {
+                    for chunk in wrap_text(quote, wrap_w.saturating_sub(2).max(8)) {
+                        rows.push(PreviewRow {
+                            kind: RowKind::Quote,
+                            text: chunk,
+                            loc,
+                        });
+                    }
+                    continue;
+                }
+
+                // Unordered list bullet (- / *)
+                let display_line = if let Some(rest) = trimmed.strip_prefix("- ") {
+                    let indent = clean.len() - trimmed.len();
+                    format!("{}• {rest}", " ".repeat(indent))
+                } else if let Some(rest) = trimmed.strip_prefix("* ") {
+                    let indent = clean.len() - trimmed.len();
+                    format!("{}• {rest}", " ".repeat(indent))
+                } else {
+                    clean
+                };
+
+                for chunk in wrap_text(&display_line, wrap_w) {
                     rows.push(PreviewRow {
                         kind: RowKind::Text,
                         text: chunk,
@@ -138,7 +242,10 @@ impl WrappedPreview {
         let mut exact = Vec::new();
         let mut fallback = Vec::new();
         for (row_idx, row) in self.rows.iter().enumerate() {
-            if row.kind != RowKind::Text {
+            if !matches!(
+                row.kind,
+                RowKind::Text | RowKind::Heading | RowKind::Code | RowKind::Quote
+            ) {
                 continue;
             }
             let lc = row.text.to_lowercase();
@@ -156,12 +263,25 @@ impl WrappedPreview {
     }
 }
 
+fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if let Some(title) = rest.strip_prefix(' ') {
+            let t = title.trim();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
 /// Word-wrap a single line into visual chunks of at most `width` characters.
 fn wrap_text(line: &str, width: usize) -> Vec<String> {
     if line.is_empty() {
         return vec![String::new()];
     }
-    // Fast path: ASCII/short lines (byte len <= width implies char len <= width).
     if line.len() <= width {
         return vec![line.to_string()];
     }
@@ -611,8 +731,8 @@ fn render(frame: &mut Frame, app: &mut App) {
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Percentage(22),
-                Constraint::Percentage(38),
-                Constraint::Percentage(40),
+                Constraint::Percentage(36),
+                Constraint::Percentage(42),
             ])
             .split(outer[1]);
         render_folders(frame, app, panes[0]);
@@ -621,7 +741,7 @@ fn render(frame: &mut Frame, app: &mut App) {
     } else {
         let panes = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
             .split(outer[1]);
         render_sessions(frame, app, panes[0]);
         render_preview(frame, app, panes[1]);
@@ -630,48 +750,118 @@ fn render(frame: &mut Frame, app: &mut App) {
     render_footer(frame, app, outer[2]);
 }
 
-fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let tool_label = match app.filters.tool {
-        Some(t) => t.to_string(),
-        None => "all".to_string(),
-    };
-    let folder_label = match &app.filters.cwd {
-        Some(c) => shorten_path(c, Some(&app.home)),
-        None => "all".to_string(),
-    };
+fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style(focused))
+        .padding(Padding::horizontal(1))
+        .title(title)
+}
 
-    let line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(&app.query),
-        Span::styled("▌", Style::default().fg(Color::Cyan)),
-        Span::raw("   "),
+fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Focus::Sessions;
+    let title = Line::from(vec![
         Span::styled(
-            format!("tool:{tool_label}"),
-            pill_style(app.filters.tool.is_some()),
+            " thrdr ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
         Span::styled(
-            format!("time:{}", app.filters.time_range.label()),
-            pill_style(app.filters.time_range != search::TimeRange::All),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!("dir:{folder_label}"),
-            pill_style(app.filters.cwd.is_some()),
+            format!("{}/{} ", app.hits.len(), app.sessions.len()),
+            Style::default().fg(COL_DIM),
         ),
     ]);
 
-    let title = format!(" thrdr ({}/{}) ", app.hits.len(), app.sessions.len());
-    let widget = Paragraph::new(line).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(border_style(app.focus == Focus::Sessions)),
-    );
-    frame.render_widget(widget, area);
+    let block = pane_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Build filter chips on the right side of the search bar.
+    let tool_chip = match app.filters.tool {
+        Some(t) => Span::styled(
+            format!(" {t} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(tool_color(t))
+                .add_modifier(Modifier::BOLD),
+        ),
+        None => Span::styled(" tool:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG)),
+    };
+
+    let time_chip = if app.filters.time_range != search::TimeRange::All {
+        Span::styled(
+            format!(" {} ", app.filters.time_range.label()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(COL_ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(" time:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG))
+    };
+
+    let dir_chip = match &app.filters.cwd {
+        Some(c) => {
+            let short = shorten_path(c, Some(&app.home));
+            let compact = truncate_chars(&short, 20);
+            Span::styled(
+                format!(" {compact} "),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COL_ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+        None => Span::styled(" dir:all ", Style::default().fg(COL_DIM).bg(COL_BAR_BG)),
+    };
+
+    let chips_len = tool_chip.content.chars().count()
+        + time_chip.content.chars().count()
+        + dir_chip.content.chars().count()
+        + 2;
+
+    let mut left_spans = vec![Span::styled(
+        "❯ ",
+        Style::default()
+            .fg(if focused { COL_ACCENT } else { COL_DIM })
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut left_len = 2;
+
+    if app.query.is_empty() && focused {
+        left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+        left_spans.push(Span::styled(
+            "search titles, folders, chats…",
+            Style::default().fg(COL_DIM),
+        ));
+        left_len += 31;
+    } else {
+        left_spans.push(Span::raw(&app.query));
+        left_len += app.query.chars().count();
+        if focused {
+            left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
+            left_len += 1;
+        }
+    }
+
+    let inner_w = inner.width as usize;
+    let gap = inner_w.saturating_sub(left_len + chips_len);
+    if gap >= 2 {
+        left_spans.push(Span::raw(" ".repeat(gap)));
+        left_spans.push(tool_chip);
+        left_spans.push(Span::raw(" "));
+        left_spans.push(time_chip);
+        left_spans.push(Span::raw(" "));
+        left_spans.push(dir_chip);
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), inner);
 }
 
 fn render_folders(frame: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Folders;
     let items: Vec<ListItem> = app
         .folders
         .iter()
@@ -682,40 +872,41 @@ fn render_folders(frame: &mut Frame, app: &mut App, area: Rect) {
             };
             ListItem::new(Line::from(vec![
                 Span::raw(label),
-                Span::styled(format!(" ({count})"), Style::default().fg(Color::DarkGray)),
+                Span::styled(format!(" {count}"), Style::default().fg(COL_DIM)),
             ]))
         })
         .collect();
 
     let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Folders ")
-                .border_style(border_style(app.focus == Focus::Folders)),
-        )
+        .block(pane_block(" Folders ", focused))
         .highlight_style(
             Style::default()
-                .bg(Color::DarkGray)
+                .bg(COL_SEL_BG)
+                .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
-        );
+        )
+        .highlight_symbol("▎ ");
 
     frame.render_stateful_widget(list, area, &mut app.folder_state);
 }
 
 fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Sessions ")
-        .border_style(border_style(app.focus == Focus::Sessions));
+    let block = pane_block(" Sessions ", app.focus == Focus::Sessions);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if app.hits.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No matching sessions.",
+                Style::default().fg(COL_DIM),
+            ))),
+            inner,
+        );
         return;
     }
 
-    // Virtualize list: only build & highlight the ~20 rows actually visible on screen.
+    // Virtualize list: only build & highlight the rows actually visible on screen.
     let visible_items = (inner.height as usize / 2).max(1);
     if app.selected < app.list_scroll {
         app.list_scroll = app.selected;
@@ -725,6 +916,7 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let start = app.list_scroll;
     let end = (start + visible_items).min(app.hits.len());
+    let inner_w = inner.width as usize;
 
     let phrase = app.query_phrase();
     let terms = app.query_terms();
@@ -734,55 +926,114 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         let row_idx = start + offset;
         let is_sel = row_idx == app.selected;
         let s = &app.sessions[hit.index];
+        let t_col = tool_color(s.tool);
 
-        let mut base = Style::default();
-        let mut dim = Style::default().fg(Color::DarkGray);
-        let mut badge = Style::default()
-            .fg(tool_color(s.tool))
-            .add_modifier(Modifier::BOLD);
+        let bg = if is_sel { Some(COL_SEL_BG) } else { None };
+        let base = apply_bg(
+            if is_sel {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+            bg,
+        );
+        let dim = apply_bg(Style::default().fg(if is_sel { COL_MUTED } else { COL_DIM }), bg);
+        let dot = apply_bg(Style::default().fg(t_col), bg);
         let marker = if is_sel {
-            let sel_bg = Color::Indexed(236);
-            base = base.bg(sel_bg).add_modifier(Modifier::BOLD);
-            dim = Style::default().fg(Color::Gray).bg(sel_bg);
-            badge = badge.bg(sel_bg);
-            Span::styled("▎", Style::default().fg(Color::Cyan).bg(sel_bg))
+            Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
         } else {
             Span::raw(" ")
         };
 
-        let mut title_spans = vec![
-            marker.clone(),
-            Span::styled(format!("[{:<6}] ", s.tool), badge),
-            Span::styled(format!("{} ", s.display_date()), dim),
-        ];
-        title_spans.extend(highlight_spans(&s.title, &phrase, &terms, base, true));
+        // Line 1: marker + tool dot + truncated title + right-aligned relative date
+        let rel_date = s.relative_date();
+        let date_w = display_width(&rel_date);
+        let prefix_w = 4; // "▎ ● "
+        let title_budget = inner_w.saturating_sub(prefix_w + date_w + 2);
+        let title_text = truncate_width(&s.title, title_budget);
+        let title_w = display_width(&title_text);
+        let right_pad = inner_w.saturating_sub(prefix_w + title_w + date_w);
 
-        let mut sub_spans = vec![marker, Span::styled("         ", dim)];
-        if let Some(snippet) = &hit.snippet {
-            sub_spans.push(Span::styled("↳ ", dim));
-            sub_spans.extend(highlight_spans(snippet, &phrase, &terms, dim, false));
+        let mut line1 = vec![
+            marker.clone(),
+            Span::styled(" ● ", dot),
+        ];
+        line1.extend(highlight_spans(&title_text, &phrase, &terms, base, true));
+        if right_pad > 0 {
+            line1.push(Span::styled(" ".repeat(right_pad), dim));
+        }
+        line1.push(Span::styled(rel_date, dim));
+
+        // Line 2: marker + indent + tool name + separator + snippet or compact project folder
+        let tool_name = s.tool.to_string();
+        let sub_prefix_w = 4 + display_width(&tool_name) + 3; // "▎   claude · "
+        let sub_budget = inner_w.saturating_sub(sub_prefix_w);
+
+        let mut line2 = vec![
+            marker,
+            Span::styled("   ", dim),
+            Span::styled(tool_name, dot),
+            Span::styled(" · ", dim),
+        ];
+
+        let used_sub_w = if let Some(snippet) = &hit.snippet {
+            let trimmed_snip = truncate_width(snippet, sub_budget.saturating_sub(2));
+            let w = display_width(&trimmed_snip) + 2;
+            line2.push(Span::styled("↳ ", dim));
+            line2.extend(highlight_spans(&trimmed_snip, &phrase, &terms, dim, false));
+            w
         } else {
-            let cwd = s.short_cwd(Some(&app.home));
-            sub_spans.extend(highlight_spans(&cwd, &phrase, &terms, dim, true));
+            let compact = truncate_width(&s.compact_cwd(Some(&app.home)), sub_budget);
+            let w = display_width(&compact);
+            line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
+            w
+        };
+
+        if is_sel {
+            let tail = inner_w.saturating_sub(sub_prefix_w + used_sub_w);
+            if tail > 0 {
+                line2.push(Span::styled(" ".repeat(tail), dim));
+            }
         }
 
-        lines.push(Line::from(title_spans));
-        lines.push(Line::from(sub_spans));
+        lines.push(Line::from(line1));
+        lines.push(Line::from(line2));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
+
+    if app.hits.len() > visible_items {
+        let mut sb_state = ScrollbarState::new(app.hits.len()).position(app.selected);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(Color::Indexed(237)))
+            .thumb_style(Style::default().fg(COL_DIM));
+        let sb_area = Rect {
+            x: area.x + area.width.saturating_sub(1),
+            y: area.y + 1,
+            width: 1,
+            height: area.height.saturating_sub(2),
+        };
+        frame.render_stateful_widget(scrollbar, sb_area, &mut sb_state);
+    }
 }
 
 fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Preview ")
-        .border_style(border_style(app.focus == Focus::PreviewSearch));
+    let block = pane_block(" Preview ", app.focus == Focus::PreviewSearch);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let Some(idx) = app.selected_session_idx() else {
-        frame.render_widget(Paragraph::new("No matching sessions."), inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No matching sessions.",
+                Style::default().fg(COL_DIM),
+            ))),
+            inner,
+        );
         return;
     };
 
@@ -794,8 +1045,10 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         (app.query_phrase(), app.query_terms())
     };
-    let dim = Style::default().fg(Color::DarkGray);
-    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(COL_DIM);
+    let bold = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
 
     let (header_area, search_bar_area, body_area) = if show_in_session_bar {
         let sections = Layout::default()
@@ -816,30 +1069,53 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let s = &app.sessions[idx];
-    let mut title_line = vec![Span::styled("Title: ", dim)];
-    title_line.extend(highlight_spans(&s.title, &phrase, &terms, bold, !use_preview_query));
+    let inner_w = inner.width as usize;
 
-    let cwd_display = s.short_cwd(Some(&app.home));
-    let mut dir_line = vec![Span::styled("Dir:   ", dim)];
-    dir_line.extend(highlight_spans(
+    // Header Line 1: Bold title + right-aligned colored tool pill
+    let tool_pill_text = format!(" {} ", s.tool);
+    let pill_w = display_width(&tool_pill_text);
+    let title_budget = inner_w.saturating_sub(pill_w + 2);
+    let title_disp = truncate_width(&s.title, title_budget);
+    let title_gap = inner_w.saturating_sub(display_width(&title_disp) + pill_w);
+    let mut header_line1 = highlight_spans(&title_disp, &phrase, &terms, bold, !use_preview_query);
+    if title_gap > 0 {
+        header_line1.push(Span::raw(" ".repeat(title_gap)));
+    }
+    header_line1.push(Span::styled(
+        tool_pill_text,
+        Style::default()
+            .fg(Color::Black)
+            .bg(tool_color(s.tool))
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    // Header Line 2: Dir + date
+    let date_str = s.display_date();
+    let cwd_budget = inner_w.saturating_sub(date_str.chars().count() + 8);
+    let cwd_display = truncate_chars(&s.short_cwd(Some(&app.home)), cwd_budget);
+    let mut header_line2 = vec![Span::styled("dir ", dim)];
+    header_line2.extend(highlight_spans(
         &cwd_display,
         &phrase,
         &terms,
-        Style::default(),
+        Style::default().fg(COL_MUTED),
         !use_preview_query,
     ));
+    header_line2.push(Span::styled("  ·  ", dim));
+    header_line2.push(Span::styled(date_str, dim));
+
+    // Header Line 3: Resume command
+    let cmd_preview = truncate_chars(&resume::command_preview(s), inner_w.saturating_sub(4));
+    let header_line3 = vec![
+        Span::styled("cmd ", dim),
+        Span::styled(cmd_preview, Style::default().fg(tool_color(s.tool))),
+    ];
 
     let header = Paragraph::new(vec![
-        Line::from(title_line),
-        Line::from(dir_line),
-        Line::from(vec![
-            Span::styled("Run:   ", dim),
-            Span::styled(
-                resume::command_preview(s),
-                Style::default().fg(tool_color(s.tool)),
-            ),
-        ]),
-        Line::from(Span::styled("─".repeat(inner.width as usize), dim)),
+        Line::from(header_line1),
+        Line::from(header_line2),
+        Line::from(header_line3),
+        Line::from(Span::styled("─".repeat(inner_w), Style::default().fg(COL_BORDER))),
     ]);
     frame.render_widget(header, header_area);
 
@@ -854,25 +1130,43 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         let count_text = if app.preview_query.is_empty() {
             String::new()
         } else if app.preview_matches.is_empty() {
-            "  0/0".to_string()
+            " 0/0 ".to_string()
         } else {
-            format!("  {}/{}", app.preview_match_idx + 1, app.preview_matches.len())
+            format!(" {}/{} ", app.preview_match_idx + 1, app.preview_matches.len())
         };
         let mut bar_spans = vec![
             Span::styled(
-                "/ ",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                " / ",
+                Style::default()
+                    .fg(COL_ACCENT)
+                    .bg(COL_BAR_BG)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(&app.preview_query),
+            Span::styled(&app.preview_query, Style::default().bg(COL_BAR_BG)),
         ];
+        let mut used = 3 + app.preview_query.chars().count();
         if app.focus == Focus::PreviewSearch {
-            bar_spans.push(Span::styled("▌", Style::default().fg(Color::Cyan)));
+            bar_spans.push(Span::styled(
+                "▏",
+                Style::default().fg(COL_ACCENT).bg(COL_BAR_BG),
+            ));
+            used += 1;
         }
-        bar_spans.push(Span::styled(count_text, Style::default().fg(Color::Yellow)));
-        frame.render_widget(
-            Paragraph::new(Line::from(bar_spans)).style(Style::default().bg(Color::Indexed(235))),
-            bar_area,
-        );
+        let count_w = count_text.chars().count();
+        let pad = (bar_area.width as usize).saturating_sub(used + count_w);
+        if pad > 0 {
+            bar_spans.push(Span::styled(" ".repeat(pad), Style::default().bg(COL_BAR_BG)));
+        }
+        if !count_text.is_empty() {
+            bar_spans.push(Span::styled(
+                count_text,
+                Style::default()
+                    .fg(Color::Indexed(215))
+                    .bg(COL_BAR_BG)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(bar_spans)), bar_area);
     }
 
     let Some(wrapped) = &app.wrapped_preview else {
@@ -895,93 +1189,313 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let start = app.preview_scroll;
     let end = (start + viewport).min(wrapped.rows.len());
     let active_match_row = app.preview_matches.get(app.preview_match_idx).copied();
+    let content_w = body_area.width as usize;
 
-    // Highlight ONLY the visible viewport rows (~30 lines) so frames stay instant.
+    // Style & highlight ONLY the visible viewport rows (~30 lines).
     let visible_lines: Vec<Line> = wrapped.rows[start..end]
         .iter()
         .enumerate()
         .map(|(offset, row)| {
             let row_idx = start + offset;
             let mut spans = Vec::new();
-            if use_preview_query {
+            let avail_w = if use_preview_query {
                 if active_match_row == Some(row_idx) {
                     spans.push(Span::styled("▎", Style::default().fg(Color::LightRed)));
                 } else {
                     spans.push(Span::raw(" "));
                 }
-            }
+                content_w.saturating_sub(1)
+            } else {
+                content_w
+            };
+
             match row.kind {
-                RowKind::RoleUser => spans.push(Span::styled(
-                    row.text.as_str(),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )),
-                RowKind::RoleAssistant => spans.push(Span::styled(
-                    row.text.as_str(),
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                )),
+                RowKind::RoleUser => {
+                    let label = " you ";
+                    let rule_len = avail_w.saturating_sub(label.len() + 2);
+                    spans.push(Span::styled("──", Style::default().fg(COL_BORDER)));
+                    spans.push(Span::styled(
+                        label,
+                        Style::default().fg(COL_USER).add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        "─".repeat(rule_len),
+                        Style::default().fg(COL_BORDER),
+                    ));
+                }
+                RowKind::RoleAssistant => {
+                    let label = " assistant ";
+                    let rule_len = avail_w.saturating_sub(label.len() + 2);
+                    spans.push(Span::styled("──", Style::default().fg(COL_BORDER)));
+                    spans.push(Span::styled(
+                        label,
+                        Style::default()
+                            .fg(COL_ASSISTANT)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        "─".repeat(rule_len),
+                        Style::default().fg(COL_BORDER),
+                    ));
+                }
+                RowKind::Heading => {
+                    let style = Style::default()
+                        .fg(COL_HEADING)
+                        .add_modifier(Modifier::BOLD);
+                    spans.extend(render_markdown_spans(&row.text, &phrase, &terms, style));
+                }
+                RowKind::CodeFence => {
+                    let label_w = row.text.chars().count();
+                    let rule_len = avail_w.saturating_sub(label_w + 2);
+                    spans.push(Span::styled("──", Style::default().fg(COL_BORDER)));
+                    if !row.text.is_empty() {
+                        spans.push(Span::styled(row.text.clone(), dim));
+                    }
+                    spans.push(Span::styled(
+                        "─".repeat(rule_len),
+                        Style::default().fg(COL_BORDER),
+                    ));
+                }
+                RowKind::Code => {
+                    let code_style = Style::default().fg(COL_CODE_FG).bg(COL_CODE_BG);
+                    spans.push(Span::styled(" ", code_style));
+                    spans.extend(highlight_spans(&row.text, &phrase, &terms, code_style, false));
+                    let pad = avail_w.saturating_sub(row.text.chars().count() + 1);
+                    if pad > 0 {
+                        spans.push(Span::styled(" ".repeat(pad), code_style));
+                    }
+                }
+                RowKind::Quote => {
+                    let quote_style = Style::default()
+                        .fg(COL_QUOTE)
+                        .add_modifier(Modifier::ITALIC);
+                    spans.push(Span::styled("│ ", Style::default().fg(COL_BORDER)));
+                    spans.extend(render_markdown_spans(&row.text, &phrase, &terms, quote_style));
+                }
                 RowKind::Blank => {}
-                RowKind::Text => spans.extend(highlight_spans(
-                    &row.text,
-                    &phrase,
-                    &terms,
-                    Style::default(),
-                    false,
-                )),
+                RowKind::Text => {
+                    spans.extend(render_markdown_spans(
+                        &row.text,
+                        &phrase,
+                        &terms,
+                        Style::default(),
+                    ));
+                }
             }
             Line::from(spans)
         })
         .collect();
 
     frame.render_widget(Paragraph::new(visible_lines), body_area);
+
+    if wrapped.rows.len() > viewport {
+        let mut sb_state = ScrollbarState::new(wrapped.rows.len()).position(app.preview_scroll);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .track_symbol(Some("│"))
+            .thumb_symbol("┃")
+            .track_style(Style::default().fg(Color::Indexed(237)))
+            .thumb_style(Style::default().fg(COL_DIM));
+        let sb_area = Rect {
+            x: area.x + area.width.saturating_sub(1),
+            y: body_area.y,
+            width: 1,
+            height: body_area.height,
+        };
+        frame.render_stateful_widget(scrollbar, sb_area, &mut sb_state);
+    }
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let text = match app.focus {
-        Focus::Sessions => {
-            " ↑↓/^jk move  Enter resume  Tab tool  ^T time  ^F folders  ^/ find  Alt+jk/↑↓ preview  Esc clear/quit "
-        }
-        Focus::Folders => " ↑↓/jk move  Enter filter folder  Esc back  ^F close ",
-        Focus::PreviewSearch => {
-            " type to find in session  Enter/↓/^n next  ↑/^p prev  Alt+jk/↑↓ scroll  Esc back "
-        }
+    let pairs: &[(&str, &str)] = match app.focus {
+        Focus::Sessions => &[
+            ("↑↓/^jk", "move"),
+            ("⏎", "resume"),
+            ("Tab", "tool"),
+            ("^T", "time"),
+            ("^F", "dirs"),
+            ("^/", "find"),
+            ("Alt+jk", "scroll"),
+            ("Esc", "clear/quit"),
+        ],
+        Focus::Folders => &[
+            ("↑↓/jk", "move"),
+            ("⏎", "filter"),
+            ("Esc", "back"),
+            ("^F", "close"),
+        ],
+        Focus::PreviewSearch => &[
+            ("⏎/↓/^n", "next"),
+            ("↑/^p", "prev"),
+            ("Alt+jk", "scroll"),
+            ("Esc", "back"),
+        ],
     };
-    let footer = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(footer, area);
+
+    let mut spans = vec![Span::raw(" ")];
+    for (i, (key, desc)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(
+            *key,
+            Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(COL_DIM)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn tool_color(tool: Tool) -> Color {
     match tool {
-        Tool::Claude => Color::Yellow,
-        Tool::Codex => Color::Green,
-        Tool::Agy => Color::Cyan,
-        Tool::Omp => Color::Magenta,
+        Tool::Claude => Color::Indexed(215),
+        Tool::Codex => Color::Indexed(114),
+        Tool::Agy => Color::Indexed(81),
+        Tool::Omp => Color::Indexed(177),
     }
 }
 
 fn border_style(focused: bool) -> Style {
     if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(COL_BORDER_FOCUS)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(COL_BORDER)
     }
 }
 
-fn pill_style(active: bool) -> Style {
-    if active {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
+fn apply_bg(style: Style, bg: Option<Color>) -> Style {
+    match bg {
+        Some(c) => style.bg(c),
+        None => style,
     }
 }
 
 fn match_style() -> Style {
     Style::default()
         .fg(Color::White)
-        .bg(Color::Red)
+        .bg(COL_MATCH_BG)
         .add_modifier(Modifier::BOLD)
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn truncate_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_cols {
+        return text.to_string();
+    }
+    let limit = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut cols = 0;
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let ch_w = display_width(ch.encode_utf8(&mut buf));
+        if cols + ch_w > limit {
+            break;
+        }
+        out.push(ch);
+        cols += ch_w;
+    }
+    out.push('…');
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    truncate_width(text, max_chars)
+}
+
+/// Render inline markdown (`**bold**` and `` `code` ``) with red search highlights layered on top.
+fn render_markdown_spans(
+    text: &str,
+    phrase_lc: &str,
+    terms: &[String],
+    base_style: Style,
+) -> Vec<Span<'static>> {
+    let raw: Vec<char> = text.chars().collect();
+    let mut plain: Vec<char> = Vec::with_capacity(raw.len());
+    let mut kinds: Vec<InlineKind> = Vec::with_capacity(raw.len());
+
+    let mut i = 0;
+    let mut bold = false;
+    let mut code = false;
+
+    while i < raw.len() {
+        if raw[i] == '`' {
+            // Only toggle inline code if a matching closing backtick exists ahead (or we're closing).
+            if code || raw[i + 1..].contains(&'`') {
+                code = !code;
+                i += 1;
+                continue;
+            }
+        }
+        if !code && i + 1 < raw.len() && raw[i] == '*' && raw[i + 1] == '*' {
+            let has_close = raw[i + 2..].windows(2).any(|w| w == ['*', '*']);
+            if bold || has_close {
+                bold = !bold;
+                i += 2;
+                continue;
+            }
+        }
+        plain.push(raw[i]);
+        kinds.push(if code {
+            InlineKind::Code
+        } else if bold {
+            InlineKind::Bold
+        } else {
+            InlineKind::Normal
+        });
+        i += 1;
+    }
+
+    if plain.is_empty() {
+        return vec![Span::raw("")];
+    }
+
+    let mut matched = vec![false; plain.len()];
+    if !terms.is_empty() {
+        let lower: Vec<char> = plain
+            .iter()
+            .map(|&c| c.to_lowercase().next().unwrap_or(c))
+            .collect();
+        if terms.len() > 1 {
+            mark_exact(&lower, &phrase_lc.chars().collect::<Vec<_>>(), &mut matched);
+        }
+        for term in terms {
+            let needle: Vec<char> = term.chars().collect();
+            mark_exact(&lower, &needle, &mut matched);
+        }
+    }
+
+    let hi = match_style();
+    let bold_style = base_style.fg(Color::White).add_modifier(Modifier::BOLD);
+    let inline_code_style = Style::default().fg(Color::Indexed(222)).bg(COL_SEL_BG);
+
+    let mut spans = Vec::new();
+    let mut idx = 0;
+    while idx < plain.len() {
+        let m = matched[idx];
+        let k = kinds[idx];
+        let mut end = idx + 1;
+        while end < plain.len() && matched[end] == m && kinds[end] == k {
+            end += 1;
+        }
+        let chunk: String = plain[idx..end].iter().collect();
+        let style = if m {
+            hi
+        } else {
+            match k {
+                InlineKind::Normal => base_style,
+                InlineKind::Bold => bold_style,
+                InlineKind::Code => inline_code_style,
+            }
+        };
+        spans.push(Span::styled(chunk, style));
+        idx = end;
+    }
+    spans
 }
 
 /// Split `text` into spans with matched search terms highlighted in red.
@@ -1073,7 +1587,7 @@ mod tests {
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].content, "Änderung ");
         assert_eq!(spans[1].content, "Kredit");
-        assert_eq!(spans[1].style.bg, Some(Color::Red));
+        assert_eq!(spans[1].style.bg, Some(COL_MATCH_BG));
         assert_eq!(spans[2].content, "rate");
     }
 
@@ -1088,7 +1602,21 @@ mod tests {
             false,
         );
         assert_eq!(spans[1].content, "for example");
-        assert_eq!(spans[1].style.bg, Some(Color::Red));
+        assert_eq!(spans[1].style.bg, Some(COL_MATCH_BG));
+    }
+
+    #[test]
+    fn renders_inline_markdown_with_search_highlight() {
+        let terms = vec!["graph".to_string()];
+        let spans = render_markdown_spans(
+            "**Problem:** color `graph` G",
+            "graph",
+            &terms,
+            Style::default(),
+        );
+        let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(full, "Problem: color graph G");
+        assert!(spans.iter().any(|s| s.content == "graph" && s.style.bg == Some(COL_MATCH_BG)));
     }
 
     #[test]
@@ -1152,7 +1680,6 @@ mod tests {
             }],
         );
         let mut app = App::new(vec![s], PathBuf::from("/tmp"), String::new(), None);
-        // Crossterm decodes Unix 0x1F (Ctrl+/) as Ctrl+'7'.
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL));
         assert_eq!(app.focus, Focus::PreviewSearch);
     }

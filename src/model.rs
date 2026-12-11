@@ -109,11 +109,62 @@ impl Session {
         }
     }
 
+    /// Compact human-friendly timestamp for the session list (`14m`, `3h`, `Nov 23`).
+    pub fn relative_date(&self) -> String {
+        let Some(dt) = self.updated_at else {
+            return "-".to_string();
+        };
+        let now = Utc::now();
+        let secs = (now - dt).num_seconds();
+        if secs < 0 {
+            return dt.with_timezone(&Local).format("%b %d").to_string();
+        }
+        if secs < 60 {
+            return "now".to_string();
+        }
+        if secs < 3600 {
+            return format!("{}m", secs / 60);
+        }
+        if secs < 86_400 {
+            return format!("{}h", secs / 3600);
+        }
+        if secs < 86_400 * 7 {
+            return format!("{}d", secs / 86_400);
+        }
+        let local = dt.with_timezone(&Local);
+        let now_local = now.with_timezone(&Local);
+        if local.format("%Y").to_string() == now_local.format("%Y").to_string() {
+            local.format("%b %d").to_string()
+        } else {
+            local.format("%b %Y").to_string()
+        }
+    }
+
     pub fn short_cwd(&self, home: Option<&Path>) -> String {
         let Some(cwd) = &self.cwd else {
             return "-".to_string();
         };
         shorten_path(cwd, home)
+    }
+
+    /// Short folder name for tight session rows (e.g. `thrdr` or `~`).
+    pub fn compact_cwd(&self, home: Option<&Path>) -> String {
+        let Some(cwd) = &self.cwd else {
+            return "-".to_string();
+        };
+        let short = shorten_path(cwd, home);
+        if short == "~" || short == "/" {
+            return short;
+        }
+        let parts: Vec<&str> = short.split('/').filter(|p| !p.is_empty()).collect();
+        match parts.as_slice() {
+            [] => short,
+            [only] => (*only).to_string(),
+            [.., prev, last] if prev != &"~" && prev.len() + last.len() < 26 => {
+                format!("{prev}/{last}")
+            }
+            [.., last] => (*last).to_string(),
+        }
     }
 }
 
