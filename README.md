@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.jpg" alt="thrdr logo" width="180" />
+  <img src="assets/logo.jpg" alt="thrdr logo" width="160" />
 </p>
 
 <h3 align="center">A local TUI session finder &amp; organizer for coding agents.</h3>
