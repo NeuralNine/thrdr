@@ -5,7 +5,7 @@
 <h3 align="center">A local TUI session finder &amp; organizer for coding agents.</h3>
 
 <p align="center">
-  Fuzzy-search, tag, rename, and export your coding-agent sessions across harnesses—then press Enter to resume right where you left off.
+  Search, tag, rename, and export coding-agent sessions across harnesses. Press Enter to resume where you left off.
 </p>
 
 <p align="center">
@@ -14,15 +14,15 @@
 
 ## Features
 
-- **Unified session discovery** — scans local `.jsonl` session files across multiple coding agents in parallel with zero config.
-- **Instant search &amp; highlighting** — phrase-first and fuzzy matching across titles, tags, project folders, and full chat history, with matched text highlighted and auto-scrolled into view.
-- **Markdown preview &amp; in-session search** — styled headings, inline code, tinted code blocks, and `Ctrl+/` search inside the selected conversation.
-- **Live filtering** — slice sessions by tool (`Tab`), tag (`Shift+Tab`), time window (`Ctrl+T`), or project folder (`Ctrl+F`).
-- **Rename &amp; colored tags** — give sessions `thrdr`-only display titles (`Ctrl+R`) and custom colored tags (`Ctrl+G`) with a live swatch picker, stored locally in `~/.local/share/thrdr/meta.json`.
-- **Export &amp; import** — bundle selected or filtered sessions into standard `.zip` archives (`Ctrl+E` or `--export` / `--import`) with `manifest.json`, raw logs, and readable markdown transcripts; supports native restore (`claude`, `codex`, `omp`), `agy -i` interactive handoff, and `--archive` read-only mode.
-- **Settings &amp; subagent tree** — `Ctrl+O` settings menu (`~/.config/thrdr/config.json`) with default filters and optional tree-nested subagent threads (hidden by default).
-- **Native CLI resume** — pressing `Enter` hands the terminal directly to each tool's official unmodified CLI via `exec()` in the session's original working directory.
-- **100% local &amp; private** — never touches auth/login files, never overwrites existing session files, keeps `~/.gemini/` strictly read-only, and makes zero network requests.
+- Scans local `.jsonl` session files across coding agents in parallel with no setup.
+- Phrase and fuzzy search across titles, tags, folders, and chat history, with match highlighting and auto-scroll.
+- Markdown preview with in-session search (`Ctrl+/`).
+- Filter by tool (`Tab`), tag (`Shift+Tab`), time range (`Ctrl+T`), or folder (`Ctrl+F`).
+- Local `thrdr`-only display titles (`Ctrl+R`) and colored tags (`Ctrl+G`) saved in `~/.local/share/thrdr/meta.json`.
+- Export and import `.zip` backups (`Ctrl+E`, `--export`, `--import`) containing `manifest.json`, raw logs, and markdown transcripts. Restores natively for `claude`, `codex`, and `omp`, uses interactive handoff (`agy -i`) for `agy`, and supports `--archive` read-only imports.
+- Settings menu (`Ctrl+O`, `~/.config/thrdr/config.json`) with default filters and optional tree-nested subagent threads.
+- Resumes sessions directly through each tool's official CLI via `exec()` in the original working directory.
+- Fully local: never touches auth files, never overwrites existing sessions, keeps `~/.gemini/` read-only, and makes no network requests.
 
 ## Supported Harnesses
 
@@ -94,4 +94,4 @@ thrdr --import backup.zip --archive  # import read-only into thrdr without touch
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)

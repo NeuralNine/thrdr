@@ -504,7 +504,7 @@ pub fn import_archive(
         })?;
 
         let outcome = match (mode, entry.tool) {
-            // `agy` NEVER writes into ~/.gemini/ — always stored as imported handoff session.
+            // `agy` never writes into ~/.gemini/; always store as an imported handoff session.
             (ImportMode::ArchiveOnly, _) | (ImportMode::Native, Tool::Agy) => {
                 import_as_handoff(
                     entry,
