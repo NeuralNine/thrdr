@@ -5,7 +5,7 @@
 <h3 align="center">A local TUI session finder &amp; organizer for coding agents.</h3>
 
 <p align="center">
-  Search, tag, rename, and export coding-agent sessions across harnesses. Press Enter to resume where you left off.
+  Search, tag, rename, and export coding-agent sessions across harnesses. Easily resume where you left off.
 </p>
 
 <p align="center">
