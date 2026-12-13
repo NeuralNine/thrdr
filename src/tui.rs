@@ -453,13 +453,108 @@ impl TextInput {
         self.cursor = self.char_len();
     }
 
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut pos = self.cursor.min(chars.len());
+        while pos > 0 && chars[pos - 1].is_whitespace() {
+            pos -= 1;
+        }
+        if pos > 0 {
+            let word = Self::is_word_char(chars[pos - 1]);
+            while pos > 0
+                && !chars[pos - 1].is_whitespace()
+                && Self::is_word_char(chars[pos - 1]) == word
+            {
+                pos -= 1;
+            }
+        }
+        pos
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let chars: Vec<char> = self.value.chars().collect();
+        let len = chars.len();
+        let mut pos = self.cursor.min(len);
+        while pos < len && chars[pos].is_whitespace() {
+            pos += 1;
+        }
+        if pos < len {
+            let word = Self::is_word_char(chars[pos]);
+            while pos < len
+                && !chars[pos].is_whitespace()
+                && Self::is_word_char(chars[pos]) == word
+            {
+                pos += 1;
+            }
+        }
+        pos
+    }
+
+    fn move_word_left(&mut self) {
+        self.cursor = self.prev_word_boundary();
+    }
+
+    fn move_word_right(&mut self) {
+        self.cursor = self.next_word_boundary();
+    }
+
+    fn delete_word_back(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let start_char = self.prev_word_boundary();
+        let start = self.byte_index(start_char);
+        let end = self.byte_index(self.cursor);
+        self.value.replace_range(start..end, "");
+        self.cursor = start_char;
+        true
+    }
+
+    fn delete_word_forward(&mut self) -> bool {
+        let len = self.char_len();
+        if self.cursor >= len {
+            return false;
+        }
+        let end_char = self.next_word_boundary();
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(end_char);
+        self.value.replace_range(start..end, "");
+        true
+    }
+
     fn handle_edit_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
+        self.handle_edit_key_mode(key, ctrl, alt, true)
+    }
+
+    fn handle_inline_edit_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> bool {
+        self.handle_edit_key_mode(key, ctrl, alt, false)
+    }
+
+    fn handle_edit_key_mode(
+        &mut self,
+        key: KeyEvent,
+        ctrl: bool,
+        alt: bool,
+        allow_emacs_ctrl: bool,
+    ) -> bool {
         match key.code {
-            KeyCode::Left => {
+            KeyCode::Left if ctrl || (allow_emacs_ctrl && alt) => {
+                self.move_word_left();
+                false
+            }
+            KeyCode::Right if ctrl || (allow_emacs_ctrl && alt) => {
+                self.move_word_right();
+                false
+            }
+            KeyCode::Left if !alt => {
                 self.move_left();
                 false
             }
-            KeyCode::Right => {
+            KeyCode::Right if !alt => {
                 self.move_right();
                 false
             }
@@ -471,27 +566,34 @@ impl TextInput {
                 self.move_end();
                 false
             }
-            KeyCode::Char('a') if ctrl => {
+            KeyCode::Char('a') if allow_emacs_ctrl && ctrl => {
                 self.move_home();
                 false
             }
-            KeyCode::Char('e') if ctrl => {
+            KeyCode::Char('e') if allow_emacs_ctrl && ctrl => {
                 self.move_end();
                 false
             }
-            KeyCode::Char('b') if ctrl => {
+            KeyCode::Char('b') if allow_emacs_ctrl && ctrl => {
                 self.move_left();
                 false
             }
-            KeyCode::Char('f') if ctrl => {
+            KeyCode::Char('f') if allow_emacs_ctrl && ctrl => {
                 self.move_right();
                 false
             }
-            KeyCode::Char('w' | 'u') if ctrl => {
+            KeyCode::Char('w') if allow_emacs_ctrl && ctrl => {
                 let changed = !self.is_empty();
                 self.clear();
                 changed
             }
+            KeyCode::Char('u') if ctrl => {
+                let changed = !self.is_empty();
+                self.clear();
+                changed
+            }
+            KeyCode::Backspace if ctrl || alt => self.delete_word_back(),
+            KeyCode::Delete if ctrl || alt => self.delete_word_forward(),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
             KeyCode::Char(c) if !ctrl && !alt => {
@@ -503,15 +605,29 @@ impl TextInput {
     }
 
     fn render_spans(&self, max_cols: usize, placeholder: &str) -> Vec<Span<'static>> {
+        self.render_spans_with(max_cols, placeholder, Style::default().fg(Color::White))
+    }
+
+    fn render_spans_with(
+        &self,
+        max_cols: usize,
+        placeholder: &str,
+        text_style: Style,
+    ) -> Vec<Span<'static>> {
         let cursor_style = Style::default().fg(Color::Black).bg(COL_ACCENT);
         if self.is_empty() {
-            return vec![
-                Span::styled(" ", cursor_style),
-                Span::styled(
+            let mut spans = vec![Span::styled(" ", cursor_style)];
+            if !placeholder.is_empty() {
+                let mut ph_style = Style::default().fg(COL_DIM);
+                if let Some(bg) = text_style.bg {
+                    ph_style = ph_style.bg(bg);
+                }
+                spans.push(Span::styled(
                     truncate_width(placeholder, max_cols.saturating_sub(1)),
-                    Style::default().fg(COL_DIM),
-                ),
-            ];
+                    ph_style,
+                ));
+            }
+            return spans;
         }
 
         let chars: Vec<char> = self.value.chars().collect();
@@ -546,13 +662,13 @@ impl TextInput {
         let before: String = chars[start..cursor].iter().collect();
         let mut spans = Vec::with_capacity(3);
         if !before.is_empty() {
-            spans.push(Span::styled(before, Style::default().fg(Color::White)));
+            spans.push(Span::styled(before, text_style));
         }
         if let Some(&ch) = chars.get(cursor) {
             spans.push(Span::styled(ch.to_string(), cursor_style));
             let after: String = chars[cursor + 1..end].iter().collect();
             if !after.is_empty() {
-                spans.push(Span::styled(after, Style::default().fg(Color::White)));
+                spans.push(Span::styled(after, text_style));
             }
         } else {
             spans.push(Span::styled(" ", cursor_style));
@@ -692,7 +808,7 @@ struct App {
     keybinds_scroll: usize,
     keybinds_capturing: bool,
     keybinds_error: Option<String>,
-    query: String,
+    query: TextInput,
     filters: Filters,
     hits: Vec<SearchHit>,
     selected: usize,
@@ -704,15 +820,15 @@ struct App {
     wrapped_preview: Option<WrappedPreview>,
     preview_scroll: usize,
     needs_scroll_to_match: bool,
-    preview_query: String,
+    preview_query: TextInput,
     preview_matches: Vec<usize>,
     preview_match_idx: usize,
     rename_input: TextInput,
-    tag_input: String,
+    tag_input: TextInput,
     tag_selected: usize,
     tag_scroll: usize,
     new_tag_color: TagColor,
-    group_input: String,
+    group_input: TextInput,
     group_selected: usize,
     group_scroll: usize,
     marked: HashSet<String>,
@@ -753,6 +869,11 @@ impl App {
         };
         let new_tag_color = TagColor::ALL[opts.meta.tags.len() % TagColor::ALL.len()];
 
+        let mut query = TextInput::default();
+        if !opts.initial_query.is_empty() {
+            query.set(opts.initial_query);
+        }
+
         let mut app = Self {
             sessions: opts.sessions,
             subagents_loaded: include_subagents,
@@ -767,7 +888,7 @@ impl App {
             keybinds_scroll: 0,
             keybinds_capturing: false,
             keybinds_error: None,
-            query: opts.initial_query,
+            query,
             filters,
             hits: Vec::new(),
             selected: 0,
@@ -779,15 +900,15 @@ impl App {
             wrapped_preview: None,
             preview_scroll: 0,
             needs_scroll_to_match: true,
-            preview_query: String::new(),
+            preview_query: TextInput::default(),
             preview_matches: Vec::new(),
             preview_match_idx: 0,
             rename_input: TextInput::default(),
-            tag_input: String::new(),
+            tag_input: TextInput::default(),
             tag_selected: 0,
             tag_scroll: 0,
             new_tag_color,
-            group_input: String::new(),
+            group_input: TextInput::default(),
             group_selected: 0,
             group_scroll: 0,
             marked: HashSet::new(),
@@ -812,11 +933,11 @@ impl App {
     }
 
     fn parsed_query(&self) -> ParsedQuery {
-        ParsedQuery::parse(&self.query)
+        ParsedQuery::parse(self.query.as_str())
     }
 
     fn parsed_preview_query(&self) -> ParsedQuery {
-        ParsedQuery::parse(&self.preview_query)
+        ParsedQuery::parse(self.preview_query.as_str())
     }
 
     fn save_meta(&self) {
@@ -943,7 +1064,7 @@ impl App {
         }
 
         self.rebuild_folders();
-        self.hits = search::search(&self.sessions, &self.query, &self.filters);
+        self.hits = search::search(&self.sessions, self.query.as_str(), &self.filters);
         self.selected = keep_key
             .and_then(|k| {
                 self.hits
@@ -972,7 +1093,7 @@ impl App {
                 self.subagents_loaded = true;
                 self.wrapped_preview = None;
                 self.rebuild_folders();
-                self.hits = search::search(&self.sessions, &self.query, &self.filters);
+                self.hits = search::search(&self.sessions, self.query.as_str(), &self.filters);
                 self.selected = keep_key
                     .and_then(|k| {
                         self.hits
@@ -1102,7 +1223,7 @@ impl App {
     }
 
     fn refresh_hits(&mut self) {
-        self.hits = search::search(&self.sessions, &self.query, &self.filters);
+        self.hits = search::search(&self.sessions, self.query.as_str(), &self.filters);
         self.selected = 0;
         self.list_scroll = 0;
         self.preview_query.clear();
@@ -1112,7 +1233,7 @@ impl App {
     }
 
     fn refresh_hits_keep_selected(&mut self, keep_session_idx: usize) {
-        self.hits = search::search(&self.sessions, &self.query, &self.filters);
+        self.hits = search::search(&self.sessions, self.query.as_str(), &self.filters);
         if let Some(pos) = self.hits.iter().position(|h| h.index == keep_session_idx) {
             self.selected = pos;
         } else {
@@ -1397,9 +1518,14 @@ impl App {
     }
 
     fn tag_modal_items(&self) -> Vec<TagModalItem> {
-        let filter = self.tag_input.trim().trim_start_matches('#').to_lowercase();
+        let filter = self
+            .tag_input
+            .as_str()
+            .trim()
+            .trim_start_matches('#')
+            .to_lowercase();
         let mut items = Vec::new();
-        if let Some(norm) = normalize_tag(&self.tag_input)
+        if let Some(norm) = normalize_tag(self.tag_input.as_str())
             && !self.meta.tags.contains_key(&norm)
         {
             items.push(TagModalItem::Create(norm));
@@ -1433,10 +1559,10 @@ impl App {
     }
 
     fn group_modal_items(&self) -> Vec<GroupModalItem> {
-        let filter = self.group_input.trim().to_lowercase();
+        let filter = self.group_input.as_str().trim().to_lowercase();
         let all_groups = self.meta.all_group_names();
         let mut items = Vec::new();
-        if let Some(norm) = normalize_group(&self.group_input)
+        if let Some(norm) = normalize_group(self.group_input.as_str())
             && !all_groups.iter().any(|g| g.eq_ignore_ascii_case(&norm))
         {
             items.push(GroupModalItem::Create(norm));
@@ -1929,16 +2055,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                 app.preview_query.clear();
                 app.refresh_preview_matches();
             }
-            KeyCode::Backspace => {
-                if app.preview_query.pop().is_some() {
+            _ => {
+                if app.preview_query.handle_inline_edit_key(key, ctrl, alt) {
                     app.refresh_preview_matches();
                 }
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                app.preview_query.push(c);
-                app.refresh_preview_matches();
-            }
-            _ => {}
         },
         Focus::Folders => match key.code {
             KeyCode::Up | KeyCode::Char('k') => app.move_folder(-1),
@@ -1971,19 +2092,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
                     return Some(None);
                 }
             }
-            KeyCode::Backspace => {
-                if app.query.pop().is_some() {
-                    app.refresh_hits();
-                }
-            }
             KeyCode::Char('?') if !ctrl && !alt && app.query.is_empty() => {
                 app.open_help_modal();
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                app.query.push(c);
-                app.refresh_hits();
+            _ => {
+                if app.query.handle_inline_edit_key(key, ctrl, alt) {
+                    app.refresh_hits();
+                }
             }
-            _ => {}
         },
     }
 
@@ -2199,7 +2315,10 @@ fn handle_import_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
         KeyCode::Char('n') if ctrl => app.move_import_selection(1),
         // Backspace right after a `/` goes up one folder instead of deleting the slash.
         KeyCode::Backspace
-            if app.import_input.cursor_at_end() && app.import_input.as_str().ends_with('/') =>
+            if !ctrl
+                && !alt
+                && app.import_input.cursor_at_end()
+                && app.import_input.as_str().ends_with('/') =>
         {
             let (dir, _) = split_picker_input(app.import_input.as_str(), &app.home);
             if let Some(parent) = dir.parent() {
@@ -2241,33 +2360,24 @@ fn handle_tag_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
         KeyCode::Down => app.move_tag_selection(1),
         KeyCode::Char('k' | 'p') if ctrl => app.move_tag_selection(-1),
         KeyCode::Char('j' | 'n') if ctrl => app.move_tag_selection(1),
+        KeyCode::Left if ctrl || alt => app.tag_input.move_word_left(),
+        KeyCode::Right if ctrl || alt => app.tag_input.move_word_right(),
         KeyCode::Left => step_selected_tag_color(app, -1),
         KeyCode::Right => step_selected_tag_color(app, 1),
         KeyCode::Char('h') if ctrl => step_selected_tag_color(app, -1),
         KeyCode::Char('l') if ctrl => step_selected_tag_color(app, 1),
-        KeyCode::Delete => delete_selected_tag(app),
+        KeyCode::Delete if !ctrl && !alt => delete_selected_tag(app),
         KeyCode::Char('d') if ctrl => delete_selected_tag(app),
         KeyCode::Enter => apply_selected_tag_item(app),
         KeyCode::Char(' ') if !ctrl && !alt && app.tag_input.is_empty() => {
             apply_selected_tag_item(app);
         }
-        KeyCode::Char('w' | 'u') if ctrl => {
-            app.tag_input.clear();
-            app.tag_selected = 0;
-            app.tag_scroll = 0;
-        }
-        KeyCode::Backspace => {
-            if app.tag_input.pop().is_some() {
+        _ => {
+            if app.tag_input.handle_edit_key(key, ctrl, alt) {
                 app.tag_selected = 0;
                 app.tag_scroll = 0;
             }
         }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            app.tag_input.push(c);
-            app.tag_selected = 0;
-            app.tag_scroll = 0;
-        }
-        _ => {}
     }
 }
 
@@ -2353,26 +2463,15 @@ fn handle_group_key(app: &mut App, key: KeyEvent, ctrl: bool, alt: bool) {
         KeyCode::Down => app.move_group_selection(1),
         KeyCode::Char('k' | 'p') if ctrl => app.move_group_selection(-1),
         KeyCode::Char('j' | 'n') if ctrl => app.move_group_selection(1),
-        KeyCode::Delete => delete_selected_group(app),
+        KeyCode::Delete if !ctrl && !alt => delete_selected_group(app),
         KeyCode::Char('d') if ctrl => delete_selected_group(app),
         KeyCode::Enter => apply_selected_group_item(app),
-        KeyCode::Char('w' | 'u') if ctrl => {
-            app.group_input.clear();
-            app.group_selected = 0;
-            app.group_scroll = 0;
-        }
-        KeyCode::Backspace => {
-            if app.group_input.pop().is_some() {
+        _ => {
+            if app.group_input.handle_edit_key(key, ctrl, alt) {
                 app.group_selected = 0;
                 app.group_scroll = 0;
             }
         }
-        KeyCode::Char(c) if !ctrl && !alt => {
-            app.group_input.push(c);
-            app.group_selected = 0;
-            app.group_scroll = 0;
-        }
-        _ => {}
     }
 }
 
@@ -2709,11 +2808,23 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    let inner_w = inner.width as usize;
     let chips_len: usize = chips
         .iter()
         .map(|c| display_width(&c.content))
         .sum::<usize>()
         + chips.len().saturating_sub(1);
+
+    let full_budget = inner_w.saturating_sub(2);
+    let chips_budget = inner_w.saturating_sub(2 + chips_len + 2);
+    let show_chips = !chips.is_empty() && inner_w >= 2 + chips_len + 6;
+    let query_cols =
+        display_width(app.query.as_str()) + usize::from(focused && app.query.cursor_at_end());
+    let query_budget = if show_chips && query_cols <= chips_budget {
+        chips_budget
+    } else {
+        full_budget
+    };
 
     let mut left_spans = vec![Span::styled(
         "❯ ",
@@ -2721,23 +2832,20 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
             .fg(if focused { COL_ACCENT } else { COL_DIM })
             .add_modifier(Modifier::BOLD),
     )];
-    let mut left_len = 2;
 
-    if app.query.is_empty() && focused {
-        let placeholder = "search titles, tags, chats…";
-        left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        left_spans.push(Span::styled(placeholder, Style::default().fg(COL_DIM)));
-        left_len += 1 + display_width(placeholder);
+    let query_spans = if focused {
+        app.query
+            .render_spans_with(query_budget, "search titles, tags, chats…", Style::default())
     } else {
-        left_spans.push(Span::raw(&app.query));
-        left_len += display_width(&app.query);
-        if focused {
-            left_spans.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-            left_len += 1;
-        }
-    }
+        vec![Span::raw(truncate_width(app.query.as_str(), query_budget))]
+    };
+    let query_w: usize = query_spans
+        .iter()
+        .map(|s| display_width(&s.content))
+        .sum();
+    let left_len = 2 + query_w;
+    left_spans.extend(query_spans);
 
-    let inner_w = inner.width as usize;
     let gap = inner_w.saturating_sub(left_len + chips_len);
     if !chips.is_empty() && gap >= 2 {
         left_spans.push(Span::raw(" ".repeat(gap)));
@@ -3237,25 +3345,33 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             format!(" {}/{} ", app.preview_match_idx + 1, app.preview_matches.len())
         };
-        let mut bar_spans = vec![
-            Span::styled(
-                " / ",
-                Style::default()
-                    .fg(COL_ACCENT)
-                    .bg(COL_BAR_BG)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&app.preview_query, Style::default().bg(COL_BAR_BG)),
-        ];
-        let mut used = 3 + app.preview_query.chars().count();
-        if app.focus == Focus::PreviewSearch {
-            bar_spans.push(Span::styled(
-                "▏",
-                Style::default().fg(COL_ACCENT).bg(COL_BAR_BG),
-            ));
-            used += 1;
-        }
         let count_w = count_text.chars().count();
+        let query_budget = (bar_area.width as usize).saturating_sub(3 + count_w);
+        let mut bar_spans = vec![Span::styled(
+            " / ",
+            Style::default()
+                .fg(COL_ACCENT)
+                .bg(COL_BAR_BG)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let query_spans = if app.focus == Focus::PreviewSearch {
+            app.preview_query.render_spans_with(
+                query_budget,
+                "",
+                Style::default().bg(COL_BAR_BG),
+            )
+        } else {
+            vec![Span::styled(
+                truncate_width(app.preview_query.as_str(), query_budget),
+                Style::default().bg(COL_BAR_BG),
+            )]
+        };
+        let query_w: usize = query_spans
+            .iter()
+            .map(|s| display_width(&s.content))
+            .sum();
+        bar_spans.extend(query_spans);
+        let used = 3 + query_w;
         let pad = (bar_area.width as usize).saturating_sub(used + count_w);
         if pad > 0 {
             bar_spans.push(Span::styled(" ".repeat(pad), Style::default().bg(COL_BAR_BG)));
@@ -4127,17 +4243,7 @@ fn render_tag_modal(frame: &mut Frame, app: &mut App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    if app.tag_input.is_empty() {
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        input_line.push(Span::styled(
-            truncate_width("add or filter tags…", input_budget),
-            Style::default().fg(COL_DIM),
-        ));
-    } else {
-        let visible = tail_width(&app.tag_input, input_budget);
-        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-    }
+    input_line.extend(app.tag_input.render_spans(input_budget, "add or filter tags…"));
 
     let divider = Line::from(Span::styled(
         "─".repeat(inner_w),
@@ -4304,17 +4410,10 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
             .fg(COL_ACCENT)
             .add_modifier(Modifier::BOLD),
     )];
-    if app.group_input.is_empty() {
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-        input_line.push(Span::styled(
-            truncate_width("add or select group…", input_budget),
-            Style::default().fg(COL_DIM),
-        ));
-    } else {
-        let visible = tail_width(&app.group_input, input_budget);
-        input_line.push(Span::styled(visible, Style::default().fg(Color::White)));
-        input_line.push(Span::styled("▏", Style::default().fg(COL_ACCENT)));
-    }
+    input_line.extend(
+        app.group_input
+            .render_spans(input_budget, "add or select group…"),
+    );
 
     let divider = Line::from(Span::styled(
         "─".repeat(inner_w),
@@ -4824,32 +4923,6 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
         width: w,
         height: h,
     }
-}
-
-fn tail_width(text: &str, max_cols: usize) -> String {
-    if max_cols == 0 {
-        return String::new();
-    }
-    if display_width(text) <= max_cols {
-        return text.to_string();
-    }
-    let limit = max_cols.saturating_sub(1);
-    let mut kept = Vec::new();
-    let mut cols = 0;
-    let mut buf = [0u8; 4];
-    for ch in text.chars().rev() {
-        let ch_w = display_width(ch.encode_utf8(&mut buf));
-        if cols + ch_w > limit {
-            break;
-        }
-        kept.push(ch);
-        cols += ch_w;
-    }
-    kept.reverse();
-    let mut out = String::with_capacity(kept.len() + 3);
-    out.push('…');
-    out.extend(kept);
-    out
 }
 
 fn tool_color(tool: Tool) -> Color {
@@ -6025,7 +6098,7 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         handle_key(&mut app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
-        assert_eq!(app.query, "a?");
+        assert_eq!(app.query.as_str(), "a?");
 
         handle_key(&mut app, KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::HelpModal);
@@ -6105,6 +6178,67 @@ mod tests {
 
         let _ = std::fs::remove_file(&app.settings_path);
         let _ = std::fs::remove_file(&app.meta_path);
+    }
+
+    #[test]
+    fn search_and_modals_support_arrow_cursor_and_ctrl_word_delete() {
+        let mut app = sample_app("Rust CLI build", "text_edit");
+
+        // Main search bar: Left/Right/Home/End insert in middle, Ctrl+Backspace/Ctrl+Delete delete words.
+        for c in "rust build".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.query.as_str(), "rust build");
+        for _ in 0..5 {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        for c in "cli ".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.query.as_str(), "rust cli build");
+
+        // Ctrl+Delete deletes forward word ("build"); Ctrl+Backspace deletes backward word ("cli").
+        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(app.query.as_str(), "rust cli ");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.query.as_str(), "rust ");
+
+        // Ctrl+Left jumps to start of word, Home/End work.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(app.query.as_str(), "!rust ");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.query.as_str(), "rust ");
+
+        // Preview search (Ctrl+/) also supports Left/Right and Ctrl+Backspace / Ctrl+Delete.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::PreviewSearch);
+        for c in "foo bar".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        for _ in 0..4 {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.preview_query.as_str(), "foox bar");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.preview_query.as_str(), " bar");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(app.preview_query.as_str(), "");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // Group modal supports Left/Right and Ctrl+Backspace / Ctrl+Delete.
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        assert_eq!(app.focus, Focus::GroupModal);
+        for c in "work notes".chars() {
+            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(app.group_input.as_str(), "work ");
+        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.group_input.as_str(), "");
     }
 
     fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
