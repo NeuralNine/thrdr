@@ -268,7 +268,10 @@ mod tests {
             "agy -i \"Continue from transcript.md\""
         );
         let cmd = build_resume_command(&handoff_agy);
-        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(args[0], "-i");
         assert!(args[1].contains(&md.display().to_string()));
 
@@ -320,10 +323,8 @@ mod tests {
 
     #[test]
     fn is_binary_in_path_checks_executable_metadata_only() {
-        let base = std::env::temp_dir().join(format!(
-            "thrdr-resume-path-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("thrdr-resume-path-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let bin_dir_a = base.join("bin_a");
         let bin_dir_b = base.join("bin_b");

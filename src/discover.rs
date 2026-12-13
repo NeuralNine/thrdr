@@ -533,13 +533,9 @@ fn parse_agy_file(dir: &Path, transcript: &Path, include_subagents: bool) -> Opt
     let mut messages: Vec<PreviewMessage> = Vec::new();
 
     for line in reader.lines().map_while(Result::ok) {
-        let want_sys = include_subagents
-            && subagent_sender.is_none()
-            && line.contains("\"SYSTEM_MESSAGE\"");
-        if !want_sys
-            && !line.contains("\"USER_INPUT\"")
-            && !line.contains("\"PLANNER_RESPONSE\"")
-        {
+        let want_sys =
+            include_subagents && subagent_sender.is_none() && line.contains("\"SYSTEM_MESSAGE\"");
+        if !want_sys && !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
             continue;
         }
         let Ok(val) = serde_json::from_str::<Value>(&line) else {

@@ -364,10 +364,7 @@ impl KeySpec {
                     && matches!(key.code, KeyCode::Char(actual) if actual.eq_ignore_ascii_case(&expected))
             }
             KeyCode::Enter | KeyCode::F(_) => {
-                key.code == self.code
-                    && ctrl == want_ctrl
-                    && alt == want_alt
-                    && shift == want_shift
+                key.code == self.code && ctrl == want_ctrl && alt == want_alt && shift == want_shift
             }
             _ => key.code == self.code && key.modifiers == self.modifiers,
         }
@@ -552,10 +549,7 @@ impl TagColor {
     }
 
     pub fn step(self, delta: isize) -> Self {
-        let idx = Self::ALL
-            .iter()
-            .position(|&c| c == self)
-            .unwrap_or(0) as isize;
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0) as isize;
         let next = (idx + delta).rem_euclid(Self::ALL.len() as isize) as usize;
         Self::ALL[next]
     }
@@ -743,8 +737,12 @@ impl MetaStore {
         });
         for s in sessions {
             if s.tags.iter().any(|t| t == name) {
-                let updated: Vec<String> =
-                    s.tags.iter().filter(|t| t.as_str() != name).cloned().collect();
+                let updated: Vec<String> = s
+                    .tags
+                    .iter()
+                    .filter(|t| t.as_str() != name)
+                    .cloned()
+                    .collect();
                 s.set_tags(updated);
             }
         }
@@ -813,14 +811,8 @@ impl MetaStore {
 }
 
 pub fn normalize_group(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
-    let collapsed = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         None
     } else {
@@ -966,7 +958,9 @@ mod tests {
     fn keybinds_parse_match_serialize_and_reject_unsafe_keys() {
         assert!(KeySpec::parse("a").is_none());
         assert!(KeySpec::parse("ctrl+c").is_none());
-        assert!(KeySpec::from_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)).is_none());
+        assert!(
+            KeySpec::from_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)).is_none()
+        );
 
         let alt_b = KeySpec::parse("Alt+B").unwrap();
         assert_eq!(alt_b.to_config_string(), "alt+b");

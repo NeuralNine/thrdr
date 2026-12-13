@@ -443,8 +443,7 @@ fn eval_atom_on_session(atom: &QueryAtom, session: &Session, tool_lc: &str) -> O
         fuzzy_score(cwd_lc, term)
     };
     let tag_needle = term.trim_start_matches('#');
-    let in_tags = !tag_needle.is_empty()
-        && session.tags_lc.iter().any(|t| t.contains(tag_needle));
+    let in_tags = !tag_needle.is_empty() && session.tags_lc.iter().any(|t| t.contains(tag_needle));
     let in_group = !session.group_lc.is_empty() && session.group_lc.contains(term);
     let in_meta = tool_lc.contains(term) || id_lc.contains(term);
     let in_body = body_lc.contains(term);
@@ -620,10 +619,7 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
                 plain_phrase: parsed.plain_phrase.clone(),
             };
             match find_best_message_line(&session.messages, &line_query) {
-                Some((loc, line)) => (
-                    Some(loc),
-                    Some(snippet_around(line, &line_query, 90)),
-                ),
+                Some((loc, line)) => (Some(loc), Some(snippet_around(line, &line_query, 90))),
                 None => (None, None),
             }
         } else {
@@ -644,9 +640,11 @@ pub fn search(sessions: &[Session], query: &str, filters: &Filters) -> Vec<Searc
         } else {
             std::cmp::Ordering::Equal
         };
-        pin_cmp
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| sessions[b.index].updated_at.cmp(&sessions[a.index].updated_at))
+        pin_cmp.then_with(|| b.score.cmp(&a.score)).then_with(|| {
+            sessions[b.index]
+                .updated_at
+                .cmp(&sessions[a.index].updated_at)
+        })
     });
     nest_subagent_hits(sessions, hits)
 }
@@ -1033,7 +1031,10 @@ mod tests {
 
         // Uppercase OR / || matches either branch; lowercase "or" is a literal word.
         let or_upper = search(&sessions, "cli OR \"local setup\"", &Filters::default());
-        let or_upper_ids: Vec<&str> = or_upper.iter().map(|h| sessions[h.index].id.as_str()).collect();
+        let or_upper_ids: Vec<&str> = or_upper
+            .iter()
+            .map(|h| sessions[h.index].id.as_str())
+            .collect();
         assert_eq!(or_upper_ids.len(), 2);
         assert!(or_upper_ids.contains(&"1"));
         assert!(or_upper_ids.contains(&"3"));
@@ -1063,8 +1064,15 @@ mod tests {
         assert_eq!(sessions[quoted_or[0].index].id, "3");
 
         // Parentheses + precedence: (A OR B) && C vs A OR B C.
-        let grouped = search(&sessions, "(\"rust\" || flask) && server", &Filters::default());
-        let grouped_ids: Vec<&str> = grouped.iter().map(|h| sessions[h.index].id.as_str()).collect();
+        let grouped = search(
+            &sessions,
+            "(\"rust\" || flask) && server",
+            &Filters::default(),
+        );
+        let grouped_ids: Vec<&str> = grouped
+            .iter()
+            .map(|h| sessions[h.index].id.as_str())
+            .collect();
         assert_eq!(grouped_ids.len(), 2);
         assert!(grouped_ids.contains(&"1"));
         assert!(grouped_ids.contains(&"4"));

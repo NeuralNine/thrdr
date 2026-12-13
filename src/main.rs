@@ -73,12 +73,12 @@ fn main() {
         std::process::exit(1);
     };
 
-    let meta_path = MetaStore::default_path()
-        .unwrap_or_else(|| home.join(".thrdr").join("meta.json"));
+    let meta_path =
+        MetaStore::default_path().unwrap_or_else(|| home.join(".thrdr").join("meta.json"));
     let mut meta = MetaStore::load(&meta_path);
 
-    let settings_path = Settings::default_path()
-        .unwrap_or_else(|| home.join(".thrdr").join("config.json"));
+    let settings_path =
+        Settings::default_path().unwrap_or_else(|| home.join(".thrdr").join("config.json"));
     let settings = Settings::load(&settings_path);
 
     let query = cli.query.join(" ");

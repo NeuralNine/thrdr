@@ -484,9 +484,7 @@ impl TextInput {
         }
         if pos < len {
             let word = Self::is_word_char(chars[pos]);
-            while pos < len
-                && !chars[pos].is_whitespace()
-                && Self::is_word_char(chars[pos]) == word
+            while pos < len && !chars[pos].is_whitespace() && Self::is_word_char(chars[pos]) == word
             {
                 pos += 1;
             }
@@ -719,7 +717,11 @@ fn split_picker_input(raw: &str, home: &Path) -> (PathBuf, String) {
         None => ("", input),
     };
     let dir = transfer::expand_tilde_str(dir_part, home);
-    let dir = if dir.is_absolute() { dir } else { home.join(dir) };
+    let dir = if dir.is_absolute() {
+        dir
+    } else {
+        home.join(dir)
+    };
     (normalize_lexical(&dir), filter.to_string())
 }
 
@@ -774,7 +776,11 @@ fn list_picker_entries(dir: &Path, filter: &str) -> io::Result<Vec<PickerEntry>>
             });
         }
     }
-    zips.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+    zips.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     dirs.sort_by_key(|e| e.name.to_lowercase());
 
     let mut out = Vec::with_capacity(dirs.len() + zips.len() + 1);
@@ -1025,10 +1031,7 @@ impl App {
             None => 0,
             Some(active) => tabs
                 .iter()
-                .position(|t| {
-                    t.as_deref()
-                        .is_some_and(|g| g.eq_ignore_ascii_case(active))
-                })
+                .position(|t| t.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(active)))
                 .unwrap_or(0),
         };
         let next = (cur as isize + delta).rem_euclid(tabs.len() as isize) as usize;
@@ -1137,8 +1140,7 @@ impl App {
             return;
         }
         let max = (self.open_with_tools.len() - 1) as isize;
-        self.open_with_selected =
-            (self.open_with_selected as isize + delta).clamp(0, max) as usize;
+        self.open_with_selected = (self.open_with_selected as isize + delta).clamp(0, max) as usize;
     }
 
     fn move_settings_selection(&mut self, delta: isize) {
@@ -1508,8 +1510,12 @@ impl App {
         self.meta = MetaStore::load(&self.meta_path);
         let include_subagents = self.subagents_loaded || self.filters.include_subagents;
         let imported_dir = transfer::imported_dir_from_meta(&self.meta_path, &self.home);
-        let mut sessions =
-            discover::load_all_with_imported_dir(&self.home, &imported_dir, None, include_subagents);
+        let mut sessions = discover::load_all_with_imported_dir(
+            &self.home,
+            &imported_dir,
+            None,
+            include_subagents,
+        );
         self.meta.apply_to_sessions(&mut sessions);
         self.sessions = sessions;
         self.wrapped_preview = None;
@@ -1738,10 +1744,8 @@ fn build_folder_list(
             *counts.entry(cwd.clone()).or_insert(0) += 1;
         }
     }
-    let mut items: Vec<(Option<String>, usize)> = counts
-        .into_iter()
-        .map(|(k, v)| (Some(k), v))
-        .collect();
+    let mut items: Vec<(Option<String>, usize)> =
+        counts.into_iter().map(|(k, v)| (Some(k), v)).collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     items.insert(0, (None, total));
     items
@@ -1794,8 +1798,8 @@ pub fn run(opts: RunOptions) -> io::Result<Option<LaunchAction>> {
 
     // Opt into enhanced key reporting so Shift+Enter is distinguishable from plain Enter.
     // Skip Kitty probing inside tmux to avoid query timeouts, using modifyOtherKeys=1 instead.
-    let use_kitty = std::env::var_os("TMUX").is_none()
-        && supports_keyboard_enhancement().unwrap_or(false);
+    let use_kitty =
+        std::env::var_os("TMUX").is_none() && supports_keyboard_enhancement().unwrap_or(false);
     if use_kitty {
         if execute!(
             stdout,
@@ -1892,10 +1896,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Option<Option<LaunchAction>> {
     }
 
     if app.focus != Focus::SelectMode
-        && app
-            .settings
-            .keybinds
-            .matches(KeyAction::FindInSession, key)
+        && app.settings.keybinds.matches(KeyAction::FindInSession, key)
     {
         if app.focus == Focus::PreviewSearch {
             app.focus = Focus::Sessions;
@@ -2634,10 +2635,7 @@ fn render_group_tabs(frame: &mut Frame, app: &App, area: Rect) {
         None => 0,
         Some(active) => tabs
             .iter()
-            .position(|t| {
-                t.as_deref()
-                    .is_some_and(|g| g.eq_ignore_ascii_case(active))
-            })
+            .position(|t| t.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(active)))
             .unwrap_or(0),
     };
 
@@ -2745,9 +2743,7 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     let title = Line::from(vec![
         Span::styled(
             " thrdr ",
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("{}/{} ", app.hits.len(), app.visible_total_sessions()),
@@ -2834,15 +2830,15 @@ fn render_search_bar(frame: &mut Frame, app: &App, area: Rect) {
     )];
 
     let query_spans = if focused {
-        app.query
-            .render_spans_with(query_budget, "search titles, tags, chats…", Style::default())
+        app.query.render_spans_with(
+            query_budget,
+            "search titles, tags, chats…",
+            Style::default(),
+        )
     } else {
         vec![Span::raw(truncate_width(app.query.as_str(), query_budget))]
     };
-    let query_w: usize = query_spans
-        .iter()
-        .map(|s| display_width(&s.content))
-        .sum();
+    let query_w: usize = query_spans.iter().map(|s| display_width(&s.content)).sum();
     let left_len = 2 + query_w;
     left_spans.extend(query_spans);
 
@@ -2955,7 +2951,10 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
             },
             bg,
         );
-        let dim = apply_bg(Style::default().fg(if is_sel { COL_MUTED } else { COL_DIM }), bg);
+        let dim = apply_bg(
+            Style::default().fg(if is_sel { COL_MUTED } else { COL_DIM }),
+            bg,
+        );
         let dot = apply_bg(Style::default().fg(t_col), bg);
         let marker = if is_sel {
             Span::styled("▎", Style::default().fg(COL_ACCENT).bg(COL_SEL_BG))
@@ -3188,8 +3187,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
 
-    let show_in_session_bar =
-        app.focus == Focus::PreviewSearch || !app.preview_query.is_empty();
+    let show_in_session_bar = app.focus == Focus::PreviewSearch || !app.preview_query.is_empty();
     let use_preview_query = !app.preview_query.is_empty();
     let parsed_query = if use_preview_query {
         app.parsed_preview_query()
@@ -3343,7 +3341,11 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
         } else if app.preview_matches.is_empty() {
             " 0/0 ".to_string()
         } else {
-            format!(" {}/{} ", app.preview_match_idx + 1, app.preview_matches.len())
+            format!(
+                " {}/{} ",
+                app.preview_match_idx + 1,
+                app.preview_matches.len()
+            )
         };
         let count_w = count_text.chars().count();
         let query_budget = (bar_area.width as usize).saturating_sub(3 + count_w);
@@ -3355,26 +3357,23 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )];
         let query_spans = if app.focus == Focus::PreviewSearch {
-            app.preview_query.render_spans_with(
-                query_budget,
-                "",
-                Style::default().bg(COL_BAR_BG),
-            )
+            app.preview_query
+                .render_spans_with(query_budget, "", Style::default().bg(COL_BAR_BG))
         } else {
             vec![Span::styled(
                 truncate_width(app.preview_query.as_str(), query_budget),
                 Style::default().bg(COL_BAR_BG),
             )]
         };
-        let query_w: usize = query_spans
-            .iter()
-            .map(|s| display_width(&s.content))
-            .sum();
+        let query_w: usize = query_spans.iter().map(|s| display_width(&s.content)).sum();
         bar_spans.extend(query_spans);
         let used = 3 + query_w;
         let pad = (bar_area.width as usize).saturating_sub(used + count_w);
         if pad > 0 {
-            bar_spans.push(Span::styled(" ".repeat(pad), Style::default().bg(COL_BAR_BG)));
+            bar_spans.push(Span::styled(
+                " ".repeat(pad),
+                Style::default().bg(COL_BAR_BG),
+            ));
         }
         if !count_text.is_empty() {
             bar_spans.push(Span::styled(
@@ -3538,9 +3537,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(" "),
             Span::styled(
                 icon,
-                Style::default()
-                    .fg(icon_color)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(text, Style::default().fg(msg_color)),
         ]);
@@ -3601,9 +3598,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("⏎/←→".to_string(), "toggle"),
             ("Esc".to_string(), "done"),
         ],
-        Focus::KeybindsModal if app.keybinds_capturing => vec![
-            ("Esc".to_string(), "cancel"),
-        ],
+        Focus::KeybindsModal if app.keybinds_capturing => vec![("Esc".to_string(), "cancel")],
         Focus::KeybindsModal => vec![
             ("↑↓".to_string(), "select"),
             ("⏎".to_string(), "rebind"),
@@ -3629,10 +3624,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             ("⏎".to_string(), "open"),
             ("Esc".to_string(), "cancel"),
         ],
-        Focus::HelpModal => vec![
-            ("↑↓".to_string(), "scroll"),
-            ("Esc".to_string(), "close"),
-        ],
+        Focus::HelpModal => vec![("↑↓".to_string(), "scroll"), ("Esc".to_string(), "close")],
     };
 
     let max_w = area.width as usize;
@@ -3652,7 +3644,10 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             key,
             Style::default().fg(COL_MUTED).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(COL_DIM)));
+        spans.push(Span::styled(
+            format!(" {desc}"),
+            Style::default().fg(COL_DIM),
+        ));
         used += item_w;
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -3665,9 +3660,7 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
 
     let title = Line::from(vec![Span::styled(
         " Settings ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -3711,7 +3704,11 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
             tool_val,
             if tool_active {
                 Style::default()
-                    .fg(app.settings.default_tool.map(tool_color).unwrap_or(COL_ACCENT))
+                    .fg(app
+                        .settings
+                        .default_tool
+                        .map(tool_color)
+                        .unwrap_or(COL_ACCENT))
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(COL_DIM)
@@ -3721,9 +3718,7 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
             "Default time range",
             time_val,
             if time_active {
-                Style::default()
-                    .fg(COL_ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(COL_DIM)
             },
@@ -3764,9 +3759,7 @@ fn render_settings_modal(frame: &mut Frame, app: &App) {
                 (
                     "Keybindings",
                     format!("{custom} custom →"),
-                    Style::default()
-                        .fg(COL_ACCENT)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
                 )
             } else {
                 (
@@ -3840,9 +3833,7 @@ fn render_open_with_modal(frame: &mut Frame, app: &App) {
 
     let title = Line::from(vec![Span::styled(
         " Open with ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -3938,9 +3929,7 @@ fn render_rename_modal(frame: &mut Frame, app: &App) {
     let title = Line::from(vec![
         Span::styled(
             " Rename ",
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("· thrdr only ", Style::default().fg(COL_DIM)),
     ]);
@@ -3954,9 +3943,7 @@ fn render_rename_modal(frame: &mut Frame, app: &App) {
     let input_budget = inner_w.saturating_sub(3); // "❯ " + "▏"
     let mut input_line = vec![Span::styled(
         "❯ ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )];
     input_line.extend(
         app.rename_input
@@ -3998,11 +3985,12 @@ fn render_export_modal(frame: &mut Frame, app: &App) {
     let title = Line::from(vec![
         Span::styled(
             " Export ",
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("· {count} session{s} "), Style::default().fg(COL_DIM)),
+        Span::styled(
+            format!("· {count} session{s} "),
+            Style::default().fg(COL_DIM),
+        ),
     ]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -4014,9 +4002,7 @@ fn render_export_modal(frame: &mut Frame, app: &App) {
     let input_budget = inner_w.saturating_sub(3);
     let mut input_line = vec![Span::styled(
         "❯ ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )];
     input_line.extend(
         app.export_input
@@ -4032,7 +4018,10 @@ fn render_export_modal(frame: &mut Frame, app: &App) {
         Line::from(vec![
             Span::styled("zip   ", Style::default().fg(COL_DIM)),
             Span::styled(
-                truncate_width("manifest + raw logs + transcript.md", inner_w.saturating_sub(6)),
+                truncate_width(
+                    "manifest + raw logs + transcript.md",
+                    inner_w.saturating_sub(6),
+                ),
                 Style::default().fg(COL_DIM),
             ),
         ])
@@ -4063,9 +4052,7 @@ fn render_import_modal(frame: &mut Frame, app: &mut App) {
     let title = Line::from(vec![
         Span::styled(
             " Import ",
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("· zip archive ", Style::default().fg(COL_DIM)),
     ]);
@@ -4079,9 +4066,7 @@ fn render_import_modal(frame: &mut Frame, app: &mut App) {
     let input_budget = inner_w.saturating_sub(3);
     let mut input_line = vec![Span::styled(
         "❯ ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )];
     input_line.extend(app.import_input.render_spans(input_budget, "~/"));
 
@@ -4096,7 +4081,10 @@ fn render_import_modal(frame: &mut Frame, app: &mut App) {
     if app.import_entries.is_empty() {
         let (msg, style) = match &app.import_list_error {
             Some(err) => (err.as_str(), Style::default().fg(Color::Red)),
-            None => ("no .zip files or folders match", Style::default().fg(COL_DIM)),
+            None => (
+                "no .zip files or folders match",
+                Style::default().fg(COL_DIM),
+            ),
         };
         lines.push(Line::from(Span::styled(
             truncate_width(&format!("  {msg}"), inner_w),
@@ -4225,9 +4213,7 @@ fn render_tag_modal(frame: &mut Frame, app: &mut App) {
 
     let title = Line::from(vec![Span::styled(
         " Tags ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -4239,11 +4225,12 @@ fn render_tag_modal(frame: &mut Frame, app: &mut App) {
     let input_budget = inner_w.saturating_sub(3);
     let mut input_line = vec![Span::styled(
         "❯ ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )];
-    input_line.extend(app.tag_input.render_spans(input_budget, "add or filter tags…"));
+    input_line.extend(
+        app.tag_input
+            .render_spans(input_budget, "add or filter tags…"),
+    );
 
     let divider = Line::from(Span::styled(
         "─".repeat(inner_w),
@@ -4302,9 +4289,7 @@ fn render_tag_modal(frame: &mut Frame, app: &mut App) {
                     row_spans.push(Span::styled(
                         " + ",
                         apply_bg(
-                            Style::default()
-                                .fg(COL_ACCENT)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
                             bg,
                         ),
                     ));
@@ -4392,9 +4377,7 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
 
     let title = Line::from(vec![Span::styled(
         " Groups ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -4406,9 +4389,7 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
     let input_budget = inner_w.saturating_sub(3);
     let mut input_line = vec![Span::styled(
         "❯ ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )];
     input_line.extend(
         app.group_input
@@ -4463,9 +4444,7 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
                     row_spans.push(Span::styled(
                         " + ",
                         apply_bg(
-                            Style::default()
-                                .fg(COL_ACCENT)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
                             bg,
                         ),
                     ));
@@ -4478,10 +4457,8 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
                             bg,
                         ),
                     ));
-                    let right = Span::styled(
-                        " new ",
-                        apply_bg(Style::default().fg(COL_ACCENT), bg),
-                    );
+                    let right =
+                        Span::styled(" new ", apply_bg(Style::default().fg(COL_ACCENT), bg));
                     (w, Some(right))
                 }
                 GroupModalItem::Existing(name) => {
@@ -4527,7 +4504,10 @@ fn render_group_modal(frame: &mut Frame, app: &mut App) {
                 GroupModalItem::Ungrouped => {
                     let label = "Remove from group";
                     let w = 3 + display_width(label);
-                    row_spans.push(Span::styled(" × ", apply_bg(Style::default().fg(COL_DIM), bg)));
+                    row_spans.push(Span::styled(
+                        " × ",
+                        apply_bg(Style::default().fg(COL_DIM), bg),
+                    ));
                     row_spans.push(Span::styled(
                         label,
                         apply_bg(
@@ -4578,9 +4558,7 @@ fn render_keybinds_modal(frame: &mut Frame, app: &mut App) {
     let title = Line::from(vec![
         Span::styled(
             " Keybindings ",
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::styled("· customize ", Style::default().fg(COL_DIM)),
     ]);
@@ -4624,9 +4602,7 @@ fn render_keybinds_modal(frame: &mut Frame, app: &mut App) {
             let label = format!(" {} ", app.settings.keybinds.label(action));
             let style = if app.settings.keybinds.is_customized(action) {
                 apply_bg(
-                    Style::default()
-                        .fg(COL_ACCENT)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
                     bg,
                 )
             } else {
@@ -4788,9 +4764,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App) {
         }
         content.push(Line::from(Span::styled(
             heading.to_string(),
-            Style::default()
-                .fg(COL_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
         )));
         for (key, desc) in entries {
             let key_w = display_width(&key);
@@ -4817,9 +4791,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App) {
 
     let title = Line::from(vec![Span::styled(
         " Keybindings ",
-        Style::default()
-            .fg(COL_ACCENT)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(COL_ACCENT).add_modifier(Modifier::BOLD),
     )]);
     let block = pane_block(title, true);
     let inner = block.inner(popup);
@@ -4988,11 +4960,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Render inline markdown (`**bold**` and `` `code` ``) with red search highlights layered on top.
-fn render_markdown_spans(
-    text: &str,
-    query: &ParsedQuery,
-    base_style: Style,
-) -> Vec<Span<'static>> {
+fn render_markdown_spans(text: &str, query: &ParsedQuery, base_style: Style) -> Vec<Span<'static>> {
     let raw: Vec<char> = text.chars().collect();
     let mut plain: Vec<char> = Vec::with_capacity(raw.len());
     let mut kinds: Vec<InlineKind> = Vec::with_capacity(raw.len());
@@ -5189,7 +5157,11 @@ mod tests {
         let spans = render_markdown_spans("**Problem:** color `graph` G", &query, Style::default());
         let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(full, "Problem: color graph G");
-        assert!(spans.iter().any(|s| s.content == "graph" && s.style.bg == Some(COL_MATCH_BG)));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "graph" && s.style.bg == Some(COL_MATCH_BG))
+        );
     }
 
     #[test]
@@ -5283,7 +5255,10 @@ mod tests {
     #[test]
     fn ctrl_slash_unix_encoding_enters_preview_search() {
         let mut app = sample_app("Test", "ctrl_slash");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::PreviewSearch);
     }
 
@@ -5292,13 +5267,22 @@ mod tests {
         let mut app = sample_app("Original title", "rename");
         let _ = std::fs::remove_file(&app.meta_path);
 
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::RenameModal);
         assert_eq!(app.rename_input.as_str(), "Original title");
 
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         for c in "Custom label".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -5308,8 +5292,14 @@ mod tests {
         assert!(app.sessions[0].is_renamed());
 
         // Clearing via Ctrl+W + Enter reverts to original title cleanly.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.sessions[0].title, "Original title");
         assert!(!app.sessions[0].is_renamed());
@@ -5321,11 +5311,17 @@ mod tests {
         let mut app = sample_app("API debug", "tags");
         let _ = std::fs::remove_file(&app.meta_path);
 
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::TagModal);
 
         for c in "backend".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         let start_color = app.new_tag_color;
         handle_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
@@ -5343,13 +5339,19 @@ mod tests {
         // Toggle off, then back on, then close
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.sessions[0].tags.is_empty());
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
         assert_eq!(app.sessions[0].tags, vec!["backend"]);
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
         // Shift+Tab cycles tag filter (both legacy BackTab and Kitty Tab+SHIFT)
-        handle_key(&mut app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
         assert_eq!(app.filters.tag.as_deref(), Some("backend"));
         assert_eq!(app.hits.len(), 1);
         handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
@@ -5362,7 +5364,10 @@ mod tests {
         let mut app = sample_app("Main", "settings");
         let _ = std::fs::remove_file(&app.settings_path);
 
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::SettingsModal);
 
         // Move to Default tool (index 1) and cycle right -> Claude
@@ -5396,10 +5401,7 @@ mod tests {
 
     #[test]
     fn ctrl_e_select_mode_export_and_import_flow() {
-        let base = std::env::temp_dir().join(format!(
-            "thrdr-tui-transfer-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("thrdr-tui-transfer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_home = base.join("src");
         let dst_home = base.join("dst");
@@ -5459,20 +5461,32 @@ mod tests {
         });
 
         // Ctrl+E enters SelectMode
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::SelectMode);
         assert_eq!(app.selected, 0);
         assert!(app.marked.is_empty());
 
         // Space toggles current row without advancing cursor
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
         assert_eq!(app.marked.len(), 1);
         assert_eq!(app.selected, 0);
 
         // 'a' marks all filtered hits, pressing 'a' again unmarks all
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
         assert_eq!(app.marked.len(), 2);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
         assert!(app.marked.is_empty());
 
         // Enter with 0 marked opens ExportModal for the highlighted session
@@ -5486,26 +5500,45 @@ mod tests {
         for _ in 0..4 {
             handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         }
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        );
         assert!(app.export_input.as_str().ends_with("-1.zip"));
 
         // Esc returns to SelectMode, then select all and export to a temp zip
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::SelectMode);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.export_targets.len(), 2);
 
         let out_zip = base.join("out.zip");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         for c in out_zip.to_string_lossy().chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
         assert!(out_zip.is_file());
-        assert!(app.status_msg.as_ref().is_some_and(|(m, err)| !*err && m.contains("Exported 2 sessions")));
+        assert!(
+            app.status_msg
+                .as_ref()
+                .is_some_and(|(m, err)| !*err && m.contains("Exported 2 sessions"))
+        );
 
         // On an empty destination app, Ctrl+E -> i opens ImportModal, Tab toggles mode, Enter imports live
         let mut dst_app = App::new(RunOptions {
@@ -5522,33 +5555,65 @@ mod tests {
             settings_path: dst_home.join(".config/thrdr/config.json"),
         });
 
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
         assert_eq!(dst_app.focus, Focus::SelectMode);
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
         assert_eq!(dst_app.focus, Focus::ImportModal);
         assert_eq!(dst_app.import_mode, ImportMode::Native);
 
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        );
         assert_eq!(dst_app.import_mode, ImportMode::ArchiveOnly);
 
         for c in out_zip.to_string_lossy().chars() {
-            handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut dst_app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
 
         assert_eq!(dst_app.focus, Focus::Sessions);
         assert_eq!(dst_app.sessions.len(), 2);
         assert!(dst_app.sessions.iter().all(|s| s.is_imported()));
-        assert!(dst_app.status_msg.as_ref().is_some_and(|(m, err)| !*err && m.contains("Imported 2 sessions")));
+        assert!(
+            dst_app
+                .status_msg
+                .as_ref()
+                .is_some_and(|(m, err)| !*err && m.contains("Imported 2 sessions"))
+        );
 
         // Verify SelectMode navigation (j/k/Ctrl+j/Ctrl+k) and Ctrl+E exit clears selection.
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
         assert_eq!(dst_app.focus, Focus::SelectMode);
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        );
         assert_eq!(dst_app.selected, 1);
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
         assert_eq!(dst_app.selected, 0);
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
         assert_eq!(dst_app.marked.len(), 1);
 
         // Render check across SelectMode, ExportModal, ImportModal, and Sessions (imported badge).
@@ -5559,19 +5624,34 @@ mod tests {
         assert!(buf_text.contains("Sessions · 1 selected"));
         assert!(buf_text.contains("imported ·"));
 
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
         terminal.draw(|f| render(f, &mut dst_app)).unwrap();
         assert!(buffer_text(terminal.backend().buffer()).contains("Export"));
 
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
         terminal.draw(|f| render(f, &mut dst_app)).unwrap();
         let import_text = buffer_text(terminal.backend().buffer());
         assert!(import_text.contains("native (agy → handoff)"));
         assert!(import_text.contains("archive only"));
 
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        handle_key(&mut dst_app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut dst_app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
         assert_eq!(dst_app.focus, Focus::Sessions);
         assert!(dst_app.marked.is_empty());
 
@@ -5613,7 +5693,10 @@ mod tests {
         };
 
         // Opens in home: `..`, archives, then folders; hidden entries and non-zips are left out.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
         press(&mut app, KeyCode::Char('i'));
         assert_eq!(app.focus, Focus::ImportModal);
         assert_eq!(app.import_input.as_str(), "~/");
@@ -5659,7 +5742,10 @@ mod tests {
         assert_eq!(app.import_input.as_str(), "/");
 
         // A dot filter reveals hidden folders; no match shows an empty list.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         press(&mut app, KeyCode::Char('.'));
         assert!(names(&app).contains(&".hidden".to_string()));
         press(&mut app, KeyCode::Char('q'));
@@ -5670,7 +5756,10 @@ mod tests {
         assert_eq!(app.focus, Focus::ImportModal);
 
         // Renders the list.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         let backend = ratatui::backend::TestBackend::new(110, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
@@ -5685,8 +5774,14 @@ mod tests {
     #[test]
     fn split_picker_input_resolves_folder_and_filter() {
         let home = Path::new("/home/u");
-        assert_eq!(split_picker_input("", home), (PathBuf::from("/home/u"), String::new()));
-        assert_eq!(split_picker_input("~", home), (PathBuf::from("/home/u"), String::new()));
+        assert_eq!(
+            split_picker_input("", home),
+            (PathBuf::from("/home/u"), String::new())
+        );
+        assert_eq!(
+            split_picker_input("~", home),
+            (PathBuf::from("/home/u"), String::new())
+        );
         assert_eq!(
             split_picker_input("~/a/../b/x.z", home),
             (PathBuf::from("/home/u/b"), "x.z".to_string())
@@ -5695,7 +5790,10 @@ mod tests {
             split_picker_input("'/tmp/out.zip'", home),
             (PathBuf::from("/tmp"), "out.zip".to_string())
         );
-        assert_eq!(split_picker_input("docs/", home), (PathBuf::from("/home/u/docs"), String::new()));
+        assert_eq!(
+            split_picker_input("docs/", home),
+            (PathBuf::from("/home/u/docs"), String::new())
+        );
         assert_eq!(picker_dir_input(Path::new("/home/u"), home), "~/");
         assert_eq!(picker_dir_input(Path::new("/home/u/d"), home), "~/d/");
         assert_eq!(picker_dir_input(Path::new("/"), home), "/");
@@ -5708,25 +5806,28 @@ mod tests {
         app.available_tools = vec![Tool::Claude, Tool::Codex, Tool::Omp];
 
         // Trigger via Shift+Enter, Alt+Enter (\x1b\r Shift+Enter binding), and Ctrl+Enter
-        assert!(
-            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)).is_none()
-        );
+        assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)).is_none());
         assert_eq!(app.focus, Focus::OpenWithModal);
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
         assert!(
-            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)).is_none()
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
+            )
+            .is_none()
         );
         assert_eq!(app.focus, Focus::OpenWithModal);
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
 
-        assert!(
-            handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)).is_none()
-        );
+        assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)).is_none());
         assert_eq!(app.focus, Focus::OpenWithModal);
-        assert_eq!(app.open_with_tools, vec![Tool::Claude, Tool::Codex, Tool::Omp]);
+        assert_eq!(
+            app.open_with_tools,
+            vec![Tool::Claude, Tool::Codex, Tool::Omp]
+        );
         assert_eq!(app.open_with_selected, 0);
 
         // Global shortcuts like Tab must not trigger while modal is open
@@ -5769,17 +5870,26 @@ mod tests {
 
         // Trigger via Ctrl+X, navigate down, and press Enter for Handoff
         assert!(
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
-                .is_none()
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            )
+            .is_none()
         );
         assert_eq!(app.focus, Focus::OpenWithModal);
         assert_eq!(app.open_with_selected, 0);
 
         handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         assert_eq!(app.open_with_selected, 1);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.open_with_selected, 2);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        );
         assert_eq!(app.open_with_selected, 1);
 
         match handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
@@ -5792,11 +5902,20 @@ mod tests {
         }
 
         // Ctrl+X and q close back to Sessions
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::Sessions);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::OpenWithModal);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        );
         assert_eq!(app.focus, Focus::Sessions);
 
         // Original tool still appears first even if not in available_tools; imported non-omp shows handoff
@@ -5813,7 +5932,10 @@ mod tests {
         app.sessions = vec![imported_agy];
         app.available_tools = vec![Tool::Claude];
         app.refresh_hits();
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.open_with_tools, vec![Tool::Agy, Tool::Claude]);
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let imp_text = buffer_text(terminal.backend().buffer());
@@ -5821,10 +5943,7 @@ mod tests {
         assert!(imp_text.contains("● claude"));
         assert!(imp_text.contains("handoff"));
         // Imported agy should not display "resume" inside the modal rows
-        let modal_lines: Vec<&str> = imp_text
-            .lines()
-            .filter(|l| l.contains("● agy"))
-            .collect();
+        let modal_lines: Vec<&str> = imp_text.lines().filter(|l| l.contains("● agy")).collect();
         assert_eq!(modal_lines.len(), 1);
         assert!(modal_lines[0].contains("handoff"));
         assert!(!modal_lines[0].contains("resume"));
@@ -5858,14 +5977,10 @@ mod tests {
             }],
         );
 
-        let meta_path = std::env::temp_dir().join(format!(
-            "thrdr-test-star-meta-{}.json",
-            std::process::id()
-        ));
-        let settings_path = std::env::temp_dir().join(format!(
-            "thrdr-test-star-cfg-{}.json",
-            std::process::id()
-        ));
+        let meta_path =
+            std::env::temp_dir().join(format!("thrdr-test-star-meta-{}.json", std::process::id()));
+        let settings_path =
+            std::env::temp_dir().join(format!("thrdr-test-star-cfg-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&settings_path);
 
@@ -5889,8 +6004,14 @@ mod tests {
 
         // Move down to older session and star it via Ctrl+S -> pinned to top and stays selected.
         handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.sessions[app.selected_session_idx().unwrap()].id, "old-1");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.sessions[app.selected_session_idx().unwrap()].id,
+            "old-1"
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
         assert!(app.sessions[app.hits[0].index].starred);
         assert_eq!(app.sessions[app.hits[0].index].id, "old-1");
         assert_eq!(app.selected, 0);
@@ -5907,7 +6028,10 @@ mod tests {
         assert!(text.contains("? keys"));
 
         // Alt+s filters down to starred sessions only and lights up the ★ starred chip.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+        );
         assert!(app.filters.starred_only);
         assert_eq!(app.hits.len(), 1);
         assert_eq!(app.sessions[app.hits[0].index].id, "old-1");
@@ -5920,7 +6044,10 @@ mod tests {
         assert_eq!(app.hits.len(), 2);
 
         // Open Settings (Ctrl+O), jump to Pin starred sessions (index 4), toggle off -> chronological order.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::SettingsModal);
         terminal.draw(|f| render(f, &mut app)).unwrap();
         assert!(buffer_text(terminal.backend().buffer()).contains("Pin starred sessions"));
@@ -5971,14 +6098,10 @@ mod tests {
             }],
         );
 
-        let meta_path = std::env::temp_dir().join(format!(
-            "thrdr-test-grp-meta-{}.json",
-            std::process::id()
-        ));
-        let settings_path = std::env::temp_dir().join(format!(
-            "thrdr-test-grp-cfg-{}.json",
-            std::process::id()
-        ));
+        let meta_path =
+            std::env::temp_dir().join(format!("thrdr-test-grp-meta-{}.json", std::process::id()));
+        let settings_path =
+            std::env::temp_dir().join(format!("thrdr-test-grp-cfg-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&meta_path);
         let _ = std::fs::remove_file(&settings_path);
 
@@ -5999,10 +6122,16 @@ mod tests {
         assert!(!app.has_group_tabs());
 
         // Open Groups modal with Alt+g, create "business", and assign to first session.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+        );
         assert_eq!(app.focus, Focus::GroupModal);
         for c in "business".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::Sessions);
@@ -6011,9 +6140,15 @@ mod tests {
 
         // Move to second session and create "neuralnine".
         handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+        );
         for c in "neuralnine".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.sessions[1].group.as_deref(), Some("neuralnine"));
@@ -6027,14 +6162,20 @@ mod tests {
 
         // Search works cleanly inside the active group tab.
         for c in "invoice".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         assert_eq!(app.hits.len(), 1);
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.query.is_empty());
 
         // Alt+3 jumps directly to "neuralnine" tab.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT),
+        );
         assert_eq!(app.filters.group.as_deref(), Some("neuralnine"));
         assert_eq!(app.hits.len(), 1);
         assert_eq!(app.sessions[app.hits[0].index].id, "g-2");
@@ -6049,11 +6190,20 @@ mod tests {
         assert!(rendered.contains("neuralnine 1"));
 
         // Alt+1 returns to All tab, then delete "business" group via Ctrl+D in GroupModal.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT),
+        );
         assert!(app.filters.group.is_none());
         assert_eq!(app.hits.len(), 2);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.meta.all_group_names(), vec!["neuralnine"]);
         assert!(app.sessions[0].group.is_none());
 
@@ -6083,7 +6233,10 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // '?' on empty search opens HelpModal; '?' with non-empty query types normally.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
         assert_eq!(app.focus, Focus::HelpModal);
         terminal.draw(|f| render(f, &mut app)).unwrap();
         let help = buffer_text(terminal.backend().buffer());
@@ -6095,8 +6248,14 @@ mod tests {
         assert_eq!(app.focus, Focus::Sessions);
 
         // Typing into search bar still lets '?' be typed as part of a query; F1 still opens help.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        );
         assert_eq!(app.focus, Focus::Sessions);
         assert_eq!(app.query.as_str(), "a?");
 
@@ -6111,7 +6270,10 @@ mod tests {
         let _ = std::fs::remove_file(&app.meta_path);
 
         // Open Settings -> move to Keybindings (index 5) -> Enter opens KeybindsModal.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::SettingsModal);
         for _ in 0..5 {
             handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -6123,9 +6285,16 @@ mod tests {
         // Trying to bind a conflicting key (Ctrl+G, used by Tags) reports an error and leaves Star unchanged.
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.keybinds_capturing);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
         assert!(!app.keybinds_capturing);
-        assert!(app.keybinds_error.as_deref().is_some_and(|e| e.contains("Already bound")));
+        assert!(
+            app.keybinds_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Already bound"))
+        );
         assert_eq!(
             app.settings.keybinds.get(KeyAction::Star),
             KeyAction::Star.default_key()
@@ -6133,7 +6302,10 @@ mod tests {
 
         // Rebind Star to Alt+b -> persists to config.json and renders in footer + help.
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
         assert!(!app.keybinds_capturing);
         assert!(app.keybinds_error.is_none());
         assert_eq!(app.settings.keybinds.label(KeyAction::Star), "Alt+b");
@@ -6158,9 +6330,15 @@ mod tests {
         assert!(buffer_text(terminal.backend().buffer()).contains("Alt+b star"));
 
         // Old Ctrl+S no longer stars; new Alt+b stars!
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
         assert!(!app.sessions[0].starred);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
         assert!(app.sessions[0].starred);
 
         // Help modal reflects remapped binding dynamically.
@@ -6170,10 +6348,16 @@ mod tests {
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Reset all via Ctrl+W in KeybindsModal restores Ctrl+S.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.focus, Focus::KeybindsModal);
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
         assert!(app.settings.keybinds.is_default());
 
         let _ = std::fs::remove_file(&app.settings_path);
@@ -6186,58 +6370,106 @@ mod tests {
 
         // Main search bar: Left/Right/Home/End insert in middle, Ctrl+Backspace/Ctrl+Delete delete words.
         for c in "rust build".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         assert_eq!(app.query.as_str(), "rust build");
         for _ in 0..5 {
             handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         }
         for c in "cli ".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         assert_eq!(app.query.as_str(), "rust cli build");
 
         // Ctrl+Delete deletes forward word ("build"); Ctrl+Backspace deletes backward word ("cli").
-        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.query.as_str(), "rust cli ");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.query.as_str(), "rust ");
 
         // Ctrl+Left jumps to start of word, Home/End work.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+        );
         assert_eq!(app.query.as_str(), "!rust ");
         handle_key(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         assert_eq!(app.query.as_str(), "rust ");
 
         // Preview search (Ctrl+/) also supports Left/Right and Ctrl+Backspace / Ctrl+Delete.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+        );
         assert_eq!(app.focus, Focus::PreviewSearch);
         for c in "foo bar".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
         for _ in 0..4 {
             handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         }
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        );
         assert_eq!(app.preview_query.as_str(), "foox bar");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.preview_query.as_str(), " bar");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.preview_query.as_str(), "");
         handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         // Group modal supports Left/Right and Ctrl+Backspace / Ctrl+Delete.
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT),
+        );
         assert_eq!(app.focus, Focus::GroupModal);
         for c in "work notes".chars() {
-            handle_key(&mut app, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            handle_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+            );
         }
-        handle_key(&mut app, KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
-        handle_key(&mut app, KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.group_input.as_str(), "work ");
-        handle_key(&mut app, KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.group_input.as_str(), "");
     }
 

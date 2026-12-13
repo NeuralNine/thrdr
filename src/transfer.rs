@@ -119,7 +119,10 @@ pub fn expand_tilde_str(raw: &str, home: &Path) -> PathBuf {
     if trimmed == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         return home.join(rest);
     }
     PathBuf::from(trimmed)
@@ -177,11 +180,16 @@ pub fn write_handoff_transcript(session: &Session, base_dir: &Path) -> io::Resul
 /// When `home` differs from the process user's home (e.g. isolated tests), stays strictly under `home`.
 pub fn default_imported_dir(home: &Path) -> PathBuf {
     if dirs::home_dir().as_deref() == Some(home)
-        && let Some(meta_dir) = MetaStore::default_path().and_then(|p| p.parent().map(Path::to_path_buf))
+        && let Some(meta_dir) =
+            MetaStore::default_path().and_then(|p| p.parent().map(Path::to_path_buf))
     {
         return meta_dir.join("imported");
     }
-    let xdg = home.join(".local").join("share").join("thrdr").join("imported");
+    let xdg = home
+        .join(".local")
+        .join("share")
+        .join("thrdr")
+        .join("imported");
     if xdg.is_dir() {
         return xdg;
     }
@@ -287,11 +295,7 @@ pub fn safe_id(id: &str) -> String {
 
 /// Sanitize a raw filename into a safe single filename component.
 fn safe_filename(raw: &str, fallback: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let mut out = String::with_capacity(base.len());
     for c in base.chars() {
         if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -457,12 +461,8 @@ pub fn export_sessions(
             manifest_groups.push(g.clone());
         }
 
-        let starred = meta
-            .sessions
-            .get(&key)
-            .map(|m| m.starred)
-            .unwrap_or(false)
-            || session.starred;
+        let starred =
+            meta.sessions.get(&key).map(|m| m.starred).unwrap_or(false) || session.starred;
 
         let updated_at = session
             .updated_at
@@ -571,15 +571,13 @@ pub fn import_archive(
 
         let outcome = match (mode, entry.tool) {
             // `agy` never writes into ~/.gemini/; always store as an imported handoff session.
-            (ImportMode::ArchiveOnly, _) | (ImportMode::Native, Tool::Agy) => {
-                import_as_handoff(
-                    entry,
-                    raw_bytes,
-                    transcript_bytes,
-                    &imported_root,
-                    remap_dir,
-                )?
-            }
+            (ImportMode::ArchiveOnly, _) | (ImportMode::Native, Tool::Agy) => import_as_handoff(
+                entry,
+                raw_bytes,
+                transcript_bytes,
+                &imported_root,
+                remap_dir,
+            )?,
             (ImportMode::Native, Tool::Claude) => {
                 import_claude_native(entry, raw_bytes, home, remap_dir)?
             }
@@ -782,11 +780,7 @@ fn merge_session_meta(
         .filter(|s| !s.is_empty() && *s != entry.original_title)
         .map(ToOwned::to_owned);
 
-    let normalized_tags: Vec<String> = entry
-        .tags
-        .iter()
-        .filter_map(|t| normalize_tag(t))
-        .collect();
+    let normalized_tags: Vec<String> = entry.tags.iter().filter_map(|t| normalize_tag(t)).collect();
 
     let normalized_group = entry.group.as_deref().and_then(normalize_group);
 
@@ -1324,8 +1318,12 @@ mod tests {
     fn deflate_and_stored_zip_roundtrip() {
         let mut writer = ZipWriter::new(Utc::now());
         let big = "hello world! ".repeat(500);
-        writer.add_file("manifest.json", b"{\"version\":1}").unwrap();
-        writer.add_file("sessions/claude/1/a.jsonl", big.as_bytes()).unwrap();
+        writer
+            .add_file("manifest.json", b"{\"version\":1}")
+            .unwrap();
+        writer
+            .add_file("sessions/claude/1/a.jsonl", big.as_bytes())
+            .unwrap();
         writer.add_file("empty.txt", b"").unwrap();
         let archive = writer.finish().unwrap();
 
@@ -1601,7 +1599,9 @@ mod tests {
             .join(".omp/agent/sessions/-work-my_app/2026-11-15T10-30-00Z_omp-333.jsonl");
         assert!(expected_omp.is_file());
 
-        let agy_imported_dir = dst_home.path().join(".local/share/thrdr/imported/agy_agy-444");
+        let agy_imported_dir = dst_home
+            .path()
+            .join(".local/share/thrdr/imported/agy_agy-444");
         assert!(agy_imported_dir.join("imported.json").is_file());
         assert!(agy_imported_dir.join("transcript.jsonl").is_file());
         assert!(agy_imported_dir.join("transcript.md").is_file());
@@ -1680,7 +1680,10 @@ mod tests {
 
         let after_native = discover::load_all(dst_home.path(), None, false);
         assert_eq!(after_native.len(), 4);
-        let claude_s = after_native.iter().find(|s| s.tool == Tool::Claude).unwrap();
+        let claude_s = after_native
+            .iter()
+            .find(|s| s.tool == Tool::Claude)
+            .unwrap();
         assert!(claude_s.imported_transcript.is_none());
     }
 
