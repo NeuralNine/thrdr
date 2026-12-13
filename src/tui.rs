@@ -32,7 +32,7 @@ use crate::meta::{
 };
 use crate::model::{PreviewMessage, Session, Tool, shorten_path};
 use crate::resume::{self, LaunchAction};
-use crate::search::{self, Filters, MatchLoc, SearchHit};
+use crate::search::{self, Filters, MatchLoc, ParsedQuery, SearchHit};
 use crate::transfer::{self, ImportMode};
 
 /// Configuration passed into `tui::run`.
@@ -251,22 +251,11 @@ impl WrappedPreview {
     }
 
     /// Find the exact visual row for `target_loc` (the line shown on the left),
-    /// preferring the wrapped sub-row containing the full phrase, then longest term, then any term.
-    fn find_row_for_loc(
-        &self,
-        target_loc: MatchLoc,
-        phrase_lc: &str,
-        terms: &[String],
-    ) -> Option<usize> {
-        let primary = terms
-            .iter()
-            .max_by_key(|t| t.len())
-            .map(String::as_str)
-            .unwrap_or(phrase_lc);
-
+    /// preferring the wrapped sub-row containing the full plain phrase, full expression, or longest atom.
+    fn find_row_for_loc(&self, target_loc: MatchLoc, query: &ParsedQuery) -> Option<usize> {
         let mut first_row = None;
-        let mut primary_row = None;
-        let mut any_row = None;
+        let mut expr_row = None;
+        let mut best_atom_row: Option<(usize, usize)> = None;
 
         for (row_idx, row) in self.rows.iter().enumerate() {
             if row.loc != Some(target_loc) {
@@ -277,22 +266,31 @@ impl WrappedPreview {
             }
             first_row.get_or_insert(row_idx);
             let lc = row.text.to_lowercase();
-            if terms.len() > 1 && lc.contains(phrase_lc) {
+            if query.matches_full_phrase(&lc) {
                 return Some(row_idx);
             }
-            if primary_row.is_none() && lc.contains(primary) {
-                primary_row = Some(row_idx);
+            if expr_row.is_none() && query.matches_expr(&lc) {
+                expr_row = Some(row_idx);
             }
-            if any_row.is_none() && terms.iter().any(|t| lc.contains(t.as_str())) {
-                any_row = Some(row_idx);
+            if let Some(len) = query
+                .atoms
+                .iter()
+                .filter(|a| lc.contains(a.text_lc.as_str()))
+                .map(|a| a.text_lc.len())
+                .max()
+                && best_atom_row.is_none_or(|(best_len, _)| len > best_len)
+            {
+                best_atom_row = Some((len, row_idx));
             }
         }
-        primary_row.or(any_row).or(first_row)
+        expr_row
+            .or_else(|| best_atom_row.map(|(_, row_idx)| row_idx))
+            .or(first_row)
     }
 
     /// Collect every visual row matching an in-session search query.
-    fn find_all_rows(&self, phrase_lc: &str, terms: &[String]) -> Vec<usize> {
-        if terms.is_empty() {
+    fn find_all_rows(&self, query: &ParsedQuery) -> Vec<usize> {
+        if query.is_empty() {
             return Vec::new();
         }
         let mut exact = Vec::new();
@@ -305,14 +303,10 @@ impl WrappedPreview {
                 continue;
             }
             let lc = row.text.to_lowercase();
-            if terms.len() > 1 {
-                if lc.contains(phrase_lc) {
-                    exact.push(row_idx);
-                } else if terms.iter().any(|t| lc.contains(t.as_str())) {
-                    fallback.push(row_idx);
-                }
-            } else if lc.contains(terms[0].as_str()) {
+            if query.matches_expr(&lc) {
                 exact.push(row_idx);
+            } else if query.matches_any_atom(&lc) {
+                fallback.push(row_idx);
             }
         }
         if !exact.is_empty() { exact } else { fallback }
@@ -817,26 +811,12 @@ impl App {
         app
     }
 
-    fn query_phrase(&self) -> String {
-        self.query.trim().to_lowercase()
+    fn parsed_query(&self) -> ParsedQuery {
+        ParsedQuery::parse(&self.query)
     }
 
-    fn query_terms(&self) -> Vec<String> {
-        self.query_phrase()
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect()
-    }
-
-    fn preview_phrase(&self) -> String {
-        self.preview_query.trim().to_lowercase()
-    }
-
-    fn preview_terms(&self) -> Vec<String> {
-        self.preview_phrase()
-            .split_whitespace()
-            .map(ToOwned::to_owned)
-            .collect()
+    fn parsed_preview_query(&self) -> ParsedQuery {
+        ParsedQuery::parse(&self.preview_query)
     }
 
     fn save_meta(&self) {
@@ -1497,12 +1477,11 @@ impl App {
     }
 
     fn refresh_preview_matches(&mut self) {
-        let phrase = self.preview_phrase();
-        let terms = self.preview_terms();
+        let query = self.parsed_preview_query();
         self.preview_matches = self
             .wrapped_preview
             .as_ref()
-            .map(|w| w.find_all_rows(&phrase, &terms))
+            .map(|w| w.find_all_rows(&query))
             .unwrap_or_default();
         self.preview_match_idx = 0;
         if let Some(&row) = self.preview_matches.first() {
@@ -1552,22 +1531,21 @@ impl App {
 
         if self.needs_scroll_to_match && self.preview_query.is_empty() {
             self.needs_scroll_to_match = false;
-            let phrase = self.query_phrase();
-            let terms = self.query_terms();
-            if terms.is_empty() {
+            let query = self.parsed_query();
+            if query.is_empty() {
                 self.preview_scroll = 0;
                 return;
             }
 
             let target_loc = self.selected_hit().and_then(|h| h.match_loc).or_else(|| {
-                search::find_best_message_line(&self.sessions[session_idx].messages, &phrase, &terms)
+                search::find_best_message_line(&self.sessions[session_idx].messages, &query)
                     .map(|(loc, _)| loc)
             });
 
             let row = target_loc.and_then(|loc| {
                 self.wrapped_preview
                     .as_ref()
-                    .and_then(|w| w.find_row_for_loc(loc, &phrase, &terms))
+                    .and_then(|w| w.find_row_for_loc(loc, &query))
             });
             self.preview_scroll = row.map(|r| r.saturating_sub(2)).unwrap_or(0);
         }
@@ -2849,8 +2827,7 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
     let end = (start + visible_items).min(app.hits.len());
     let inner_w = inner.width as usize;
 
-    let phrase = app.query_phrase();
-    let terms = app.query_terms();
+    let parsed_query = app.parsed_query();
     let mut lines = Vec::with_capacity((end - start) * 2);
 
     for (offset, hit) in app.hits[start..end].iter().enumerate() {
@@ -2924,7 +2901,7 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
         let title_w = display_width(&title_text);
         let right_pad = inner_w.saturating_sub(prefix_w + title_w + date_w);
 
-        line1.extend(highlight_spans(&title_text, &phrase, &terms, base, true));
+        line1.extend(highlight_spans(&title_text, &parsed_query, base, true));
         if right_pad > 0 {
             line1.push(Span::styled(" ".repeat(right_pad), dim));
         }
@@ -2982,14 +2959,14 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
             let trimmed_snip = truncate_width(snippet, sub_budget.saturating_sub(2));
             let w = display_width(&trimmed_snip) + 2;
             line2.push(Span::styled("↳ ", dim));
-            line2.extend(highlight_spans(&trimmed_snip, &phrase, &terms, dim, false));
+            line2.extend(highlight_spans(&trimmed_snip, &parsed_query, dim, false));
             w
         } else {
             let cwd_raw = s.compact_cwd(Some(&app.home));
             if s.tags.is_empty() || sub_budget < 14 {
                 let compact = truncate_width(&cwd_raw, sub_budget);
                 let w = display_width(&compact);
-                line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
+                line2.extend(highlight_spans(&compact, &parsed_query, dim, true));
                 w
             } else {
                 let desired_tags_w: usize = s
@@ -3008,7 +2985,7 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
                 };
                 let compact = truncate_width(&cwd_raw, cwd_cap);
                 let mut used = display_width(&compact);
-                line2.extend(highlight_spans(&compact, &phrase, &terms, dim, true));
+                line2.extend(highlight_spans(&compact, &parsed_query, dim, true));
 
                 let mut rem = sub_budget.saturating_sub(used);
                 if rem >= 4 {
@@ -3032,7 +3009,7 @@ fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
                                 Style::default().fg(app.meta.tag_color(tag).to_ratatui()),
                                 bg,
                             );
-                            line2.extend(highlight_spans(&label, &phrase, &terms, tag_style, false));
+                            line2.extend(highlight_spans(&label, &parsed_query, tag_style, false));
                             used += label_w;
                             rem -= label_w;
                             shown += 1;
@@ -3106,10 +3083,10 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let show_in_session_bar =
         app.focus == Focus::PreviewSearch || !app.preview_query.is_empty();
     let use_preview_query = !app.preview_query.is_empty();
-    let (phrase, terms) = if use_preview_query {
-        (app.preview_phrase(), app.preview_terms())
+    let parsed_query = if use_preview_query {
+        app.parsed_preview_query()
     } else {
-        (app.query_phrase(), app.query_terms())
+        app.parsed_query()
     };
     let dim = Style::default().fg(COL_DIM);
     let bold = Style::default()
@@ -3154,8 +3131,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     header_line1.extend(highlight_spans(
         &title_disp,
-        &phrase,
-        &terms,
+        &parsed_query,
         bold,
         !use_preview_query,
     ));
@@ -3182,8 +3158,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut header_line2 = vec![Span::styled("dir ", dim)];
     header_line2.extend(highlight_spans(
         &cwd_display,
-        &phrase,
-        &terms,
+        &parsed_query,
         Style::default().fg(COL_MUTED),
         !use_preview_query,
     ));
@@ -3370,7 +3345,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                     let style = Style::default()
                         .fg(COL_HEADING)
                         .add_modifier(Modifier::BOLD);
-                    spans.extend(render_markdown_spans(&row.text, &phrase, &terms, style));
+                    spans.extend(render_markdown_spans(&row.text, &parsed_query, style));
                 }
                 RowKind::CodeFence => {
                     let label_w = row.text.chars().count();
@@ -3387,7 +3362,7 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                 RowKind::Code => {
                     let code_style = Style::default().fg(COL_CODE_FG).bg(COL_CODE_BG);
                     spans.push(Span::styled(" ", code_style));
-                    spans.extend(highlight_spans(&row.text, &phrase, &terms, code_style, false));
+                    spans.extend(highlight_spans(&row.text, &parsed_query, code_style, false));
                     let pad = avail_w.saturating_sub(row.text.chars().count() + 1);
                     if pad > 0 {
                         spans.push(Span::styled(" ".repeat(pad), code_style));
@@ -3398,14 +3373,13 @@ fn render_preview(frame: &mut Frame, app: &mut App, area: Rect) {
                         .fg(COL_QUOTE)
                         .add_modifier(Modifier::ITALIC);
                     spans.push(Span::styled("│ ", Style::default().fg(COL_BORDER)));
-                    spans.extend(render_markdown_spans(&row.text, &phrase, &terms, quote_style));
+                    spans.extend(render_markdown_spans(&row.text, &parsed_query, quote_style));
                 }
                 RowKind::Blank => {}
                 RowKind::Text => {
                     spans.extend(render_markdown_spans(
                         &row.text,
-                        &phrase,
-                        &terms,
+                        &parsed_query,
                         Style::default(),
                     ));
                 }
@@ -4689,6 +4663,10 @@ fn render_help_modal(frame: &mut Frame, app: &mut App) {
                     kb.label(KeyAction::ClearQuery),
                     KeyAction::ClearQuery.label(),
                 ),
+                (
+                    "\"...\" / AND / OR".to_string(),
+                    "Exact phrase & logic (&&, ||)",
+                ),
             ],
         ),
         (
@@ -4939,8 +4917,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// Render inline markdown (`**bold**` and `` `code` ``) with red search highlights layered on top.
 fn render_markdown_spans(
     text: &str,
-    phrase_lc: &str,
-    terms: &[String],
+    query: &ParsedQuery,
     base_style: Style,
 ) -> Vec<Span<'static>> {
     let raw: Vec<char> = text.chars().collect();
@@ -4983,20 +4960,15 @@ fn render_markdown_spans(
         return vec![Span::raw("")];
     }
 
-    let mut matched = vec![false; plain.len()];
-    if !terms.is_empty() {
+    let matched = if query.is_empty() {
+        vec![false; plain.len()]
+    } else {
         let lower: Vec<char> = plain
             .iter()
             .map(|&c| c.to_lowercase().next().unwrap_or(c))
             .collect();
-        if terms.len() > 1 {
-            mark_exact(&lower, &phrase_lc.chars().collect::<Vec<_>>(), &mut matched);
-        }
-        for term in terms {
-            let needle: Vec<char> = term.chars().collect();
-            mark_exact(&lower, &needle, &mut matched);
-        }
-    }
+        mark_query_matches(&lower, query, false)
+    };
 
     let hi = match_style();
     let bold_style = base_style.fg(Color::White).add_modifier(Modifier::BOLD);
@@ -5031,12 +5003,11 @@ fn render_markdown_spans(
 /// Uses char-level indexing so multi-byte Unicode (umlauts, emojis) never panics.
 fn highlight_spans(
     text: &str,
-    phrase_lc: &str,
-    terms: &[String],
+    query: &ParsedQuery,
     base_style: Style,
     allow_fuzzy: bool,
 ) -> Vec<Span<'static>> {
-    if terms.is_empty() || text.is_empty() {
+    if query.is_empty() || text.is_empty() {
         return vec![Span::styled(text.to_string(), base_style)];
     }
 
@@ -5045,27 +5016,7 @@ fn highlight_spans(
         .iter()
         .map(|&c| c.to_lowercase().next().unwrap_or(c))
         .collect();
-    let mut matched = vec![false; chars.len()];
-
-    if terms.len() > 1 {
-        mark_exact(&lower, &phrase_lc.chars().collect::<Vec<_>>(), &mut matched);
-    }
-
-    for term in terms {
-        let needle: Vec<char> = term.chars().collect();
-        if needle.is_empty() || needle.len() > lower.len() {
-            continue;
-        }
-        let found_exact = mark_exact(&lower, &needle, &mut matched);
-        if !found_exact
-            && allow_fuzzy
-            && let Some(positions) = search::fuzzy_positions(&lower, &needle)
-        {
-            for pos in positions {
-                matched[pos] = true;
-            }
-        }
-    }
+    let matched = mark_query_matches(&lower, query, allow_fuzzy);
 
     let hi = match_style();
     let mut spans = Vec::new();
@@ -5081,6 +5032,31 @@ fn highlight_spans(
         i = j;
     }
     spans
+}
+
+fn mark_query_matches(lower: &[char], query: &ParsedQuery, allow_fuzzy: bool) -> Vec<bool> {
+    let mut matched = vec![false; lower.len()];
+    if let Some(phrase) = &query.plain_phrase {
+        mark_exact(lower, &phrase.chars().collect::<Vec<_>>(), &mut matched);
+    }
+
+    for atom in &query.atoms {
+        let needle: Vec<char> = atom.text_lc.chars().collect();
+        if needle.is_empty() || needle.len() > lower.len() {
+            continue;
+        }
+        let found_exact = mark_exact(lower, &needle, &mut matched);
+        if !found_exact
+            && allow_fuzzy
+            && !atom.exact
+            && let Some(positions) = search::fuzzy_positions(lower, &needle)
+        {
+            for pos in positions {
+                matched[pos] = true;
+            }
+        }
+    }
+    matched
 }
 
 fn mark_exact(lower: &[char], needle: &[char], matched: &mut [bool]) -> bool {
@@ -5105,14 +5081,8 @@ mod tests {
 
     #[test]
     fn highlights_exact_and_unicode_matches_in_red() {
-        let terms = vec!["kredit".to_string()];
-        let spans = highlight_spans(
-            "Änderung Kreditrate",
-            "kredit",
-            &terms,
-            Style::default(),
-            false,
-        );
+        let query = ParsedQuery::parse("kredit");
+        let spans = highlight_spans("Änderung Kreditrate", &query, Style::default(), false);
         assert_eq!(spans.len(), 3);
         assert_eq!(spans[0].content, "Änderung ");
         assert_eq!(spans[1].content, "Kredit");
@@ -5122,27 +5092,28 @@ mod tests {
 
     #[test]
     fn highlights_full_phrase_continuously() {
-        let terms = vec!["for".to_string(), "example".to_string()];
-        let spans = highlight_spans(
-            "use this for example here",
-            "for example",
-            &terms,
-            Style::default(),
-            false,
-        );
+        let query = ParsedQuery::parse("for example");
+        let spans = highlight_spans("use this for example here", &query, Style::default(), false);
+        assert_eq!(spans[1].content, "for example");
+        assert_eq!(spans[1].style.bg, Some(COL_MATCH_BG));
+    }
+
+    #[test]
+    fn highlights_quoted_phrase_without_fuzzy_and_skips_boolean_operators() {
+        let query = ParsedQuery::parse("\"for example\" OR \"flsk\"");
+        let spans = highlight_spans("Flask for example", &query, Style::default(), true);
+        // "Flask" must NOT fuzzy-highlight for quoted "flsk", and "OR" is not highlighted.
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].content, "Flask ");
+        assert_eq!(spans[0].style.bg, None);
         assert_eq!(spans[1].content, "for example");
         assert_eq!(spans[1].style.bg, Some(COL_MATCH_BG));
     }
 
     #[test]
     fn renders_inline_markdown_with_search_highlight() {
-        let terms = vec!["graph".to_string()];
-        let spans = render_markdown_spans(
-            "**Problem:** color `graph` G",
-            "graph",
-            &terms,
-            Style::default(),
-        );
+        let query = ParsedQuery::parse("graph");
+        let spans = render_markdown_spans("**Problem:** color `graph` G", &query, Style::default());
         let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(full, "Problem: color graph G");
         assert!(spans.iter().any(|s| s.content == "graph" && s.style.bg == Some(COL_MATCH_BG)));
@@ -5161,15 +5132,14 @@ mod tests {
             },
         ];
         let wrapped = WrappedPreview::build(0, &msgs, 25);
-        let terms = vec!["for".to_string(), "example".to_string()];
+        let query = ParsedQuery::parse("for example");
         let row = wrapped
             .find_row_for_loc(
                 MatchLoc {
                     msg_idx: 1,
                     line_idx: 1,
                 },
-                "for example",
-                &terms,
+                &query,
             )
             .expect("should find exact row");
         assert!(wrapped.rows[row].text.contains("example"));
@@ -5180,18 +5150,25 @@ mod tests {
         let msgs = vec![
             PreviewMessage {
                 is_user: true,
-                text: "first foo line\nsecond line".to_string(),
+                text: "first foo line\nsecond bar line".to_string(),
             },
             PreviewMessage {
                 is_user: false,
-                text: "another foo match here".to_string(),
+                text: "another foo bar match here".to_string(),
             },
         ];
         let wrapped = WrappedPreview::build(0, &msgs, 40);
-        let rows = wrapped.find_all_rows("foo", &["foo".to_string()]);
+        let rows = wrapped.find_all_rows(&ParsedQuery::parse("foo"));
         assert_eq!(rows.len(), 2);
         assert!(wrapped.rows[rows[0]].text.contains("first foo"));
         assert!(wrapped.rows[rows[1]].text.contains("another foo"));
+
+        let exact_phrase_rows = wrapped.find_all_rows(&ParsedQuery::parse("\"foo bar\""));
+        assert_eq!(exact_phrase_rows.len(), 1);
+        assert!(wrapped.rows[exact_phrase_rows[0]].text.contains("foo bar"));
+
+        let or_rows = wrapped.find_all_rows(&ParsedQuery::parse("first OR second"));
+        assert_eq!(or_rows.len(), 2);
     }
 
     fn sample_app(title: &str, test_id: &str) -> App {
